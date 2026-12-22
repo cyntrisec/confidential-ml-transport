@@ -1,0 +1,9 @@
+# Settings for `cargo audit`. Every ignored advisory needs a reason and a removal condition.
+[advisories]
+ignore = [
+    # curve25519-dalek 4.1.3 can compute wrong results in its AVX-512 code. That code is
+    # compiled only with a nightly compiler, and this crate is built with stable Rust.
+    # Nightly runs only the fuzz targets.
+    # Remove this entry when we move to curve25519-dalek 5.1 or later.
+    "RUSTSEC-2026-0620",
+]
