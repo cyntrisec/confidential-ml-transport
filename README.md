@@ -135,11 +135,13 @@ A 3-message protocol establishes an encrypted session:
      [session established, encrypted data flows]
 ```
 
-1. Client sends its ephemeral X25519 public key, nonce, and attestation document binding that key
-2. Server verifies the client attestation, then responds with its public key, nonce, and attestation document binding its key
+1. Client sends its ephemeral X25519 public key, nonce, and attestation document binding both
+2. Server verifies the client attestation, then responds with its public key, nonce, and an attestation document binding its key and the client's nonce
 3. Client verifies the server attestation, both sides derive session keys, and the client sends a confirmation hash proving key agreement
 
 Session keys are derived via HKDF-SHA256 from the X25519 shared secret, salted with a transcript hash that binds both attestation hashes, both ephemeral public keys, both nonces, and the protocol version using explicit labeled framing.
+
+The client accepts only an attestation that carries the nonce it has just sent, so the server's evidence was produced for this handshake. The client speaks first and has no nonce of the server to attest: its own evidence shows which code holds its key, not when that evidence was produced.
 
 ## Usage
 
@@ -512,9 +514,9 @@ Test counts depend on features and environment:
 
 | Command | Tests | Notes |
 |---------|-------|-------|
-| `cargo test --features "mock,tcp,tdx"` | ~203 | Full suite without platform packages (115 lib + 87 integration + 1 doc-test). Proxy tests need socket permissions. |
-| `cargo test --features "mock,tcp"` | ~119 | Without TDX, Nitro, or SEV-SNP attestation tests |
-| `cargo test --all-features` | 338 passed + 6 ignored doc-tests | Requires system TSS2 headers for `azure-sev-snp` / `tss-esapi` |
+| `cargo test --features "mock,tcp,tdx"` | ~209 | Full suite without platform packages (115 lib + 93 integration + 1 doc-test). Proxy tests need socket permissions. |
+| `cargo test --features "mock,tcp"` | ~125 | Without TDX, Nitro, or SEV-SNP attestation tests |
+| `cargo test --all-features` | 344 passed + 6 ignored doc-tests | Requires system TSS2 headers for `azure-sev-snp` / `tss-esapi` |
 
 Some integration tests (proxy, session) bind TCP ports and may fail in sandboxed
 environments that restrict `SO_REUSEADDR` or ephemeral port binding. CI is the
@@ -642,6 +644,7 @@ The following security measures have been applied based on a comprehensive audit
 ### Handshake Hardening
 - **Handshake timeout** — Configurable via `SessionConfig::handshake_timeout` (default: 30 seconds). Prevents resource exhaustion from stalled or slow handshakes.
 - **Mandatory public key binding** — Each peer's attestation document must include a public key that matches its handshake key exchange. Missing public keys are rejected.
+- **Mandatory nonce binding** — The responder's attestation must carry the nonce the initiator generated for this handshake, and the initiator's attestation the nonce of its own hello. A missing or different nonce is rejected, and so is the initiator's own hello sent back to it.
 - **Measurement verification** — Optional `ExpectedMeasurements` checked during the handshake, before any application data flows. Mismatched PCR/measurement values abort the connection.
 - **Confirmation hash binds both keys** — The confirmation message includes both the send and receive keys, ensuring both parties derived identical key pairs.
 - **Handshake sequence validation** — Frame sequence numbers are validated during the handshake (initiator hello=0, responder hello=0, confirmation=1).
@@ -662,6 +665,8 @@ The following security measures have been applied based on a comprehensive audit
 
 ### Known Limitations
 - **Mutual attestation depends on real providers on both sides** — The protocol carries and verifies attestation documents from both peers. Demo deployments may intentionally pair a real provider on one side with `MockVerifier` on the other side; those demos authenticate only the side backed by a real verifier and must not be described as full production mutual identity.
+- **The initiator's evidence is not challenged** — The responder learns which code holds the initiator's key, but not that the initiator's attestation was produced for this handshake. If the responder needs that, have the initiator attest a value from the responder inside the established session.
+- **Evidence names the code, not the machine** — An attestation shows which measured code holds the peer's key. When several machines run the same code, it does not say which of them answered. Pin a per-machine value (for example Nitro PCR4) or check identity in the application if that matters.
 - **No transport binding** — The channel authenticates the data stream but does not bind to a specific transport address (IP, VSock CID). Perform a transport-level identity check separately if required.
 - **Proxy is TCP-only** — The transparent proxy currently supports TCP backends. VSock proxy support can be added by implementing the same pattern with `tokio-vsock` listeners/streams.
 

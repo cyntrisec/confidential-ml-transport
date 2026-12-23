@@ -82,6 +82,9 @@ The transparent proxy (both client and server) limits concurrent connections via
 |----------|-----------|
 | Timeout | Configurable via `SessionConfig::handshake_timeout` (default: 30s) |
 | Public key binding | Each peer's attestation must contain a public key matching its handshake DH key |
+| Nonce binding, responder | The responder attests the nonce from the initiator's hello, and the initiator compares it with the nonce it generated. An attestation made for another handshake is rejected. The responder's own nonce is bound through the transcript |
+| Nonce binding, initiator | The initiator speaks first, so its attestation carries its own nonce. This ties the attestation to its hello, but does not show the responder when it was made |
+| Mirrored hello | A responder hello that carries the initiator's own public key is rejected |
 | Confirmation binding | Confirmation hash includes both send and recv keys, proving mutual key agreement |
 | Sequence validation | Frame sequence numbers validated during handshake (hello=0, confirmation=1) |
 | Measurement verification | Optional `ExpectedMeasurements` checked before any application data flows |
@@ -89,6 +92,8 @@ The transparent proxy (both client and server) limits concurrent connections via
 ## Known Limitations
 
 - **TDX default constructor is compatibility mode**: TDX DCAP trust anchoring is implemented through `TdxVerifier::with_policy(...)` with `collateral: Some(...)` and `require_collateral: true`. The backward-compatible `TdxVerifier::new(...)` constructor uses the default policy and does not require collateral. **Do not use `TdxVerifier::new(...)` as the sole production trust decision.**
+- **The initiator's evidence is not challenged**: The responder learns which code holds the initiator's key, but not that the initiator's attestation was produced for this handshake. If the responder needs that, have the initiator attest a value from the responder inside the established session.
+- **Evidence names the code, not the machine**: An attestation shows which measured code holds the peer's key. When several machines run the same code, it does not say which of them answered. Pin a per-machine value (for example Nitro PCR4) or check identity in the application if that matters.
 - **No transport binding**: The channel does not bind to a specific transport address (IP, VSock CID). Perform transport-level identity checks separately if required.
 - **Proxy is TCP-only**: The transparent proxy supports TCP backends only.
 - **A removed frame is noticed on the next arrival**: The receiver learns that a frame is missing when a later frame or the end of the stream arrives. A receiver that waits for a message that was withheld, with nothing sent after it, sees no error until the connection ends or its own timeout fires.

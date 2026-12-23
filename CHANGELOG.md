@@ -19,9 +19,16 @@ The wire format is unchanged and the stricter check runs on the receiving side o
 - Refreshed the fuzz-harness lockfile to patched dependency releases and added RustSec audits for both the published crate and the fuzz harness.
 - CI now enforces the checked-in dependency resolution for build, test, lint, documentation, and fuzz-lock validation jobs.
 
+### Changed
+
+- **Handshake protocol version: 4 -> 5 (not compatible with earlier releases; upgrade both ends together).** The responder's attestation now carries the nonce from the initiator's hello, and the initiator compares it with the nonce it generated for this handshake. The responder's own nonce stays bound through the transcript. Message layout and transcript are unchanged. A peer that still speaks version 4 is refused at its first frame with `FrameError::UnsupportedVersion`.
+- A responder hello that carries the initiator's own public key is now rejected.
+- `AttestationProvider::attest`: the documentation now states what the handshake relies on, namely that the nonce is bound as given. The built-in providers already do this. A custom provider that ignores the nonce or returns a stored document fails the handshake, as before.
+
 ### Documentation
 
 - Updated the all-features test count after the latest regression test addition.
+- The README and the security design notes now say what the attestation of each side proves about time, and that it names the code and not the machine.
 
 ## [0.6.2] - 2026-09-17
 
