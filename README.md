@@ -462,6 +462,12 @@ Built-in attestation implementations:
 | `AzureSevSnpProvider` / `AzureSevSnpVerifier` | `azure-sev-snp` | Azure CVM HCL-backed SEV-SNP |
 | `TdxProvider` / `TdxVerifier` | `tdx` | Intel TDX (GCP, Azure) |
 
+`AzureSevSnpProvider` produces one report at a time: the vTPM of an Azure CVM
+serves a single request, and a report takes 3 to 4 seconds. Handshakes that
+arrive together are completed one after another, so a handshake that waits
+longer than `handshake_timeout` (30 seconds by default) fails. A request that
+finds the vTPM in use by another program waits for it, up to 10 seconds.
+
 ## Features
 
 | Feature | Default | Description |
@@ -516,7 +522,7 @@ Test counts depend on features and environment:
 |---------|-------|-------|
 | `cargo test --features "mock,tcp,tdx"` | ~209 | Full suite without platform packages (115 lib + 93 integration + 1 doc-test). Proxy tests need socket permissions. |
 | `cargo test --features "mock,tcp"` | ~125 | Without TDX, Nitro, or SEV-SNP attestation tests |
-| `cargo test --all-features` | 344 passed + 6 ignored doc-tests | Requires system TSS2 headers for `azure-sev-snp` / `tss-esapi` |
+| `cargo test --all-features` | 359 passed + 6 ignored doc-tests | Requires system TSS2 headers for `azure-sev-snp` / `tss-esapi` |
 
 Some integration tests (proxy, session) bind TCP ports and may fail in sandboxed
 environments that restrict `SO_REUSEADDR` or ephemeral port binding. CI is the
