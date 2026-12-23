@@ -98,7 +98,7 @@ client.send(Bytes::from("hello")).await?;
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|         magic (0xCF4D)        |  version (4)  |   msg_type    |
+|         magic (0xCF4D)        |  version (5)  |   msg_type    |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |    flags      |                  sequence                     |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -314,7 +314,7 @@ tokio::spawn(run_client_proxy(client_config, client_provider, client_verifier));
 // Now any TCP client connecting to localhost:9000 gets transparent encryption
 ```
 
-A relayed connection ends normally only after an authenticated shutdown frame from the other proxy. If the encrypted leg fails, is cut, or a frame is missing, each proxy resets its plaintext connection (TCP RST) instead of closing it, so the application sees an error and cannot take a stream that was cut short for a complete one. Half-close is not supported: when either side finishes sending, the whole relayed connection is closed.
+A relayed connection ends normally only after an authenticated shutdown frame from the other proxy. If the encrypted leg fails, is cut, or a frame is missing, each proxy resets its plaintext connection (TCP RST) instead of closing it, so the application sees an error instead of a normal end. Half-close is not supported: when either side finishes sending, the whole relayed connection is closed. An application that closes its own sending side and then waits for the reply is therefore not covered: it can see a normal end before the reply is complete.
 
 ### Sending tensors
 

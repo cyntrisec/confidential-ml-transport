@@ -7,22 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-27
+
+**Upgrade both ends of a connection together.** The handshake version changed (see Changed below), so a peer on 0.6.2 or earlier and a peer on 0.7.0 cannot open a session with each other. The frame layout is the same.
+
 ### Security
 
-- **Removed messages are now detected.** `SecureChannel` accepted any sequence number higher than the last one, so a party on the wire could remove whole encrypted messages from a session without the receiver noticing; repeated, reordered and altered messages were already rejected. Frames are now accepted only in consecutive order, starting from 0. A frame that arrives ahead of the expected number is rejected with the new `CryptoError::SequenceGap`. Reported by Lei Peng, National University of Singapore (NUS) ([90ICEDA](https://github.com/90ICEDA)).
+- **Removed messages are now detected.** `SecureChannel` accepted any sequence number higher than the last one, so a party on the wire could remove whole encrypted messages from a session without the receiver noticing; repeated, reordered and altered messages were already rejected. Frames are now accepted only in consecutive order, starting from 0. A frame that arrives ahead of the expected number is rejected with the new `CryptoError::SequenceGap`. The receiver notices a removal when the next frame or the end of the connection arrives; if the last message is withheld and the connection stays open, it only sees silence, so keep a timeout on what you wait for. All earlier releases are affected. Reported by Lei Peng, National University of Singapore (NUS) ([90ICEDA](https://github.com/90ICEDA)).
+- **The responder's attestation is now tied to this handshake.** Until now the responder attested a nonce of its own choice. The initiator could therefore not tell evidence made for this handshake from evidence recorded earlier, except by a signed time where the evidence carries one. The 0.6.1 entry on nonce binding claimed more than that. The secrecy of a session did not depend on it: completing a handshake still needed the private key that the evidence names. The change is the new handshake version under Changed below. Found in our own review.
 - **Interrupted sends no longer damage the stream.** If a `send`, `send_tensor`, `heartbeat` or `shutdown` future was dropped before it finished, the frame could be left half-written, or its sequence number used up with nothing written. The frame now stays queued and is written, in order, before the next one.
 - **The transparent proxy no longer turns a failed connection into a normal end of stream.** When the encrypted leg fails, is cut, or a frame is missing, both proxies now reset the plaintext connection instead of closing it, so the application behind the proxy sees an error.
-
-The frame layout is unchanged and the stricter check runs on the receiving side only. Peers on 0.6.2 and earlier cannot open a session with this version, because the handshake version changed (see Changed below); upgrade both ends together. Code that calls `OpeningContext::open` directly must now present sequence numbers 0, 1, 2 and so on.
-
 - Updated the workspace lockfile to patched releases of `openssl`, `rustls`, `rustls-webpki`, `webpki-roots`, `webpki-root-certs` and `time`, and moved the `nitro-inference` example to Candle 0.11, which replaces `zip` 7 with `zip` 9. `cargo audit` reports no vulnerabilities for the workspace (23 before) or the fuzz harness. The published crate's own dependency requirements are unchanged, and dependencies of its default-feature build still support Rust 1.75.
 - Refreshed the fuzz-harness lockfile to patched dependency releases and added RustSec audits for both the published crate and the fuzz harness.
 - CI now enforces the checked-in dependency resolution for build, test, lint, documentation, and fuzz-lock validation jobs.
 
 ### Changed
 
-- **Handshake protocol version: 4 -> 5 (not compatible with earlier releases; upgrade both ends together).** The responder's attestation now carries the nonce from the initiator's hello, and the initiator compares it with the nonce it generated for this handshake. The responder's own nonce stays bound through the transcript. Message layout and transcript are unchanged. A peer that still speaks version 4 is refused at its first frame with `FrameError::UnsupportedVersion`.
+- **Handshake protocol version: 4 -> 5.** Not compatible with earlier releases. The responder's attestation now carries the nonce from the initiator's hello, and the initiator compares it with the nonce it generated for this handshake. The responder's own nonce stays bound through the transcript. Message layout and transcript are unchanged. A peer that still speaks version 4 is refused at its first frame with `FrameError::UnsupportedVersion`.
 - A responder hello that carries the initiator's own public key is now rejected.
+- Code that calls `OpeningContext::open` directly must now present sequence numbers 0, 1, 2 and so on.
 - `AttestationProvider::attest`: the documentation now states what the handshake relies on, namely that the nonce is bound as given. The built-in providers already do this. A custom provider that ignores the nonce or returns a stored document fails the handshake, as before.
 
 ### Fixed
@@ -251,6 +254,7 @@ Initial release.
 - Session retry with exponential backoff.
 - Measurement/PCR verification.
 
+[0.7.0]: https://github.com/cyntrisec/confidential-ml-transport/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/cyntrisec/confidential-ml-transport/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/cyntrisec/confidential-ml-transport/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/cyntrisec/confidential-ml-transport/compare/v0.5.0...v0.6.0

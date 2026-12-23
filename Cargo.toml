@@ -3,7 +3,7 @@ members = [".", "examples/nitro-inference", "examples/hostile-host-demo"]
 
 [package]
 name = "confidential-ml-transport"
-version = "0.6.2"
+version = "0.7.0"
 edition = "2021"
 # Core/default-feature MSRV. Optional backends have higher dependency floors;
 # see the README's Features section.
