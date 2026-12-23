@@ -1,5 +1,6 @@
 # Stage 1: Build the enclave binary
-FROM rust:1.93-bookworm AS builder
+# candle-core 0.11.1 needs Rust 1.94 or newer.
+FROM rust:1.95-bookworm AS builder
 RUN apt-get update && apt-get install -y libssl-dev pkg-config && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY . .
