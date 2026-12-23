@@ -393,6 +393,8 @@ let mut client = SecureChannel::connect_with_attestation(
 
 > **Requires feature `sev-snp`:** `cargo add confidential-ml-transport --features sev-snp`
 
+`SevSnpProvider` reads reports from `/dev/sev-guest`. Tested on GCP `n2d-standard-4` Confidential VMs (AMD Milan). It needs access to that device, which usually means root.
+
 ```rust
 use std::collections::BTreeMap;
 use confidential_ml_transport::{
@@ -458,9 +460,14 @@ Built-in attestation implementations:
 | Provider/Verifier | Feature | TEE Platform |
 |---|---|---|
 | `NitroProvider` / `NitroVerifier` | `nitro` | AWS Nitro Enclaves |
-| `SevSnpProvider` / `SevSnpVerifier` | `sev-snp` | AMD SEV-SNP (Azure, GCP) |
+| `SevSnpProvider` / `SevSnpVerifier` | `sev-snp` | AMD SEV-SNP with `/dev/sev-guest` (GCP) |
 | `AzureSevSnpProvider` / `AzureSevSnpVerifier` | `azure-sev-snp` | Azure CVM HCL-backed SEV-SNP |
-| `TdxProvider` / `TdxVerifier` | `tdx` | Intel TDX (GCP, Azure) |
+| `TdxProvider` / `TdxVerifier` | `tdx` | Intel TDX with configfs-tsm (GCP) |
+
+Azure confidential VMs run under a paravisor and offer neither of these two
+interfaces: they have no `/dev/sev-guest`, and configfs-tsm refuses to make a
+TDX quote. On Azure's AMD VMs use `AzureSevSnpProvider`. For Azure's Intel VMs
+there is no provider yet.
 
 `AzureSevSnpProvider` produces one report at a time: the vTPM of an Azure CVM
 serves a single request, and a report takes 3 to 4 seconds. Handshakes that
@@ -522,7 +529,7 @@ Test counts depend on features and environment:
 |---------|-------|-------|
 | `cargo test --features "mock,tcp,tdx"` | ~209 | Full suite without platform packages (115 lib + 93 integration + 1 doc-test). Proxy tests need socket permissions. |
 | `cargo test --features "mock,tcp"` | ~125 | Without TDX, Nitro, or SEV-SNP attestation tests |
-| `cargo test --all-features` | 359 passed + 6 ignored doc-tests | Requires system TSS2 headers for `azure-sev-snp` / `tss-esapi` |
+| `cargo test --all-features` | 361 passed + 6 ignored doc-tests | Requires system TSS2 headers for `azure-sev-snp` / `tss-esapi` |
 
 Some integration tests (proxy, session) bind TCP ports and may fail in sandboxed
 environments that restrict `SO_REUSEADDR` or ephemeral port binding. CI is the

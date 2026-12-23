@@ -27,6 +27,7 @@ The frame layout is unchanged and the stricter check runs on the receiving side 
 
 ### Fixed
 
+- `SevSnpProvider`: its reports are accepted by `SevSnpVerifier` on Google Cloud. Until now handshakes with a Google Cloud SEV-SNP VM failed, for two reasons. The host adds an entry of its own to the certificate table of the report, an endorsement of its firmware, and the provider passed the whole table on where the verifier expects certificates; it now passes on the ARK, ASK, VCEK and VLEK entries only. And the reports were asked for at privilege level (VMPL) 1, the default of the `sev` crate, while the verifier's default policy accepts level 0; they are now asked for at the level the guest runs at, normally 0. **If you set `require_vmpl: Some(1)` to accept reports of this provider, go back to the default, `Some(0)`.**
 - `AzureSevSnpProvider`: attestation requests now wait for each other. The vTPM of an Azure CVM serves one request at a time: a report keeps `/dev/tpm0` open for 3 to 4 seconds, and nobody else can open it meanwhile. Calls to `attest()` made at the same moment collided: with 2, 4 and 8 calls at once, one succeeded per round and the others ended with `failed to get HCL report via vTPM: tpm error`. Requests of one process now take turns, and `AzureSevSnpProvider::new()` no longer fails while one of them is running. A request that finds the vTPM in use by another program waits for it, and a report that comes back with another program's data (possible when that program goes through `/dev/tpmrm0`) is asked for again instead of being sent to the peer, both for up to 10 seconds. A handshake that waits for its turn longer than its `handshake_timeout` still fails.
 - `AzureSevSnpProvider`: making a report no longer holds up an async thread for more than 3 seconds. The vTPM exchange and the certificate request run on tokio's blocking pool, and each step of the certificate request may take at most 10 seconds (it had no limit).
 - `azure-sev-snp-smoke` example: no longer assumes a Milan host. Azure serves the same VM size on Milan and on Genoa, and on Genoa the example stopped with "F8 pinning broken" although nothing was wrong. It now pins each supported processor generation in turn, expects exactly one to accept the report, and fetches that generation's CRL.
@@ -37,6 +38,7 @@ The frame layout is unchanged and the stricter check runs on the receiving side 
 
 - Updated the all-features test count after the latest regression test addition.
 - The README and the security design notes now say what the attestation of each side proves about time, and that it names the code and not the machine.
+- The table of attestation implementations no longer names Azure for `SevSnpProvider` and `TdxProvider`: Azure confidential VMs do not offer the interfaces those two read. `AzureSevSnpProvider` covers Azure's AMD VMs; there is no provider for its Intel VMs.
 
 ## [0.6.2] - 2026-09-17
 

@@ -28,9 +28,57 @@ const REPORT_SIZE: usize = 1184;
 ///
 /// This allows the verifier to extract the public key and nonce directly
 /// without hashing, keeping the handshake verification path unchanged.
+///
+/// # Privilege level
+///
+/// The report is asked for at the privilege level (VMPL) the guest runs at,
+/// which is 0 unless the guest runs under a paravisor or an SVSM. The
+/// verifier's default policy accepts level 0 only; see
+/// [`SnpVerifyPolicy::require_vmpl`].
 #[cfg(target_os = "linux")]
 pub struct SevSnpProvider {
     firmware: std::sync::Mutex<sev::firmware::guest::Firmware>,
+    vmpl: u32,
+}
+
+/// Where Linux shows the privilege level (VMPL) an SEV-SNP guest runs at. Older
+/// kernels do not have the file.
+#[cfg(target_os = "linux")]
+const GUEST_VMPL_FILE: &str = "/sys/devices/system/cpu/sev/vmpl";
+
+/// The privilege level to ask reports for: the one this guest runs at.
+///
+/// Without a readable value it is 0. That cannot produce a wrong report: the
+/// firmware refuses a level more privileged than the guest's own.
+#[cfg(target_os = "linux")]
+fn guest_vmpl(file: &std::path::Path) -> u32 {
+    std::fs::read_to_string(file)
+        .ok()
+        .and_then(|level| level.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// The endorsement certificates (ARK, ASK, VCEK or VLEK) from the table the
+/// host adds to an extended report, one after the other.
+///
+/// The table may also hold entries that are not certificates, such as a
+/// revocation list or the host's own data: Google Cloud adds an endorsement
+/// of its firmware. The verifier expects certificates only and would refuse
+/// the whole document.
+#[cfg(target_os = "linux")]
+fn endorsement_certificates(table: &[sev::firmware::host::CertTableEntry]) -> Vec<u8> {
+    use sev::firmware::host::CertType;
+
+    table
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.cert_type,
+                CertType::ARK | CertType::ASK | CertType::VCEK | CertType::VLEK
+            )
+        })
+        .flat_map(|entry| entry.data.iter().copied())
+        .collect()
 }
 
 #[cfg(target_os = "linux")]
@@ -47,6 +95,7 @@ impl SevSnpProvider {
         })?;
         Ok(Self {
             firmware: std::sync::Mutex::new(firmware),
+            vmpl: guest_vmpl(std::path::Path::new(GUEST_VMPL_FILE)),
         })
     }
 }
@@ -88,23 +137,14 @@ impl AttestationProvider for SevSnpProvider {
             .firmware
             .lock()
             .map_err(|e| AttestError::GenerationFailed(format!("firmware mutex poisoned: {e}")))?;
-        let (report_bytes, certs) =
-            fw.get_ext_report(None, Some(report_data), None)
-                .map_err(|e| {
-                    AttestError::GenerationFailed(format!("SEV-SNP get_ext_report failed: {e}"))
-                })?;
+        // The level is given explicitly: the crate's own default is 1.
+        let (report_bytes, certs) = fw
+            .get_ext_report(None, Some(report_data), Some(self.vmpl))
+            .map_err(|e| {
+                AttestError::GenerationFailed(format!("SEV-SNP get_ext_report failed: {e}"))
+            })?;
 
-        // Serialize certificate chain entries to DER bytes.
-        let cert_chain_bytes = match certs {
-            Some(entries) => {
-                let mut chain_buf = Vec::new();
-                for entry in &entries {
-                    chain_buf.extend_from_slice(&entry.data);
-                }
-                chain_buf
-            }
-            None => Vec::new(),
-        };
+        let cert_chain_bytes = endorsement_certificates(certs.as_deref().unwrap_or_default());
 
         // Build wire document: marker + report_size + report + cert_chain_size + cert_chain
         let raw = encode_sev_snp_document(&report_bytes, &cert_chain_bytes);
@@ -718,6 +758,86 @@ mod tests {
         assert_eq!(parsed[1], cert2);
     }
 
+    /// A certificate that stands in for a VCEK or VLEK: only its name matters here.
+    #[cfg(target_os = "linux")]
+    fn leaf_certificate(name: &str) -> Vec<u8> {
+        use openssl::{asn1::Asn1Time, hash::MessageDigest, pkey::PKey, rsa::Rsa, x509};
+
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut subject = x509::X509Name::builder().unwrap();
+        subject.append_entry_by_text("CN", name).unwrap();
+        let subject = subject.build();
+        let mut cert = x509::X509::builder().unwrap();
+        cert.set_subject_name(&subject).unwrap();
+        cert.set_issuer_name(&subject).unwrap();
+        cert.set_pubkey(&key).unwrap();
+        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        cert.sign(&key, MessageDigest::sha256()).unwrap();
+        cert.build().to_der().unwrap()
+    }
+
+    /// The table as Google Cloud delivers it: the three certificates, then the
+    /// endorsement of its firmware, which is not a certificate. The type of
+    /// every entry is read from its GUID, as with a table from the host.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_endorsement_certificates_are_passed_on() {
+        use openssl::x509::X509;
+        use sev::firmware::host::{CertTableEntry, CertType};
+        use sev::parser::ByteParser;
+
+        const GOOGLE_FIRMWARE: [u8; 16] = [
+            0x9f, 0x41, 0x16, 0xcd, 0xc5, 0x03, 0x4f, 0x5a, 0x8f, 0x6f, 0xfb, 0x68, 0x88, 0x2f,
+            0x4c, 0xe2,
+        ];
+        let entry = |cert_type, data: &[u8]| CertTableEntry::new(cert_type, data.to_vec());
+        let der = |pem: &[u8]| X509::from_pem(pem).unwrap().to_der().unwrap();
+        let ark = der(include_bytes!("../../test_assets/sev-snp/Milan/ark.pem"));
+        let ask = der(include_bytes!("../../test_assets/sev-snp/Milan/ask.pem"));
+        let crl = include_bytes!("../../test_assets/sev-snp/Milan/crl.der");
+
+        for (kind, name) in [(CertType::VCEK, "SEV-VCEK"), (CertType::VLEK, "SEV-VLEK")] {
+            let leaf = leaf_certificate(name);
+            let table = [
+                entry(kind, &leaf),
+                entry(CertType::ASK, &ask),
+                entry(CertType::CRL, crl),
+                entry(CertType::ARK, &ark),
+                entry(
+                    CertType::from_bytes(&GOOGLE_FIRMWARE).unwrap(),
+                    &[0x0a, 0xb5, 0x25, 0x0a, 0x30, 0x82],
+                ),
+            ];
+
+            let chain = parse_der_certificates(&endorsement_certificates(&table)).unwrap();
+            assert_eq!(chain, [leaf.clone(), ask.clone(), ark.clone()]);
+            let roles = super::super::sev_errors::classify_certs_by_cn(&chain).unwrap();
+            assert_eq!(
+                (roles.ark, roles.ask, roles.vek),
+                (ark.clone(), ask.clone(), leaf)
+            );
+        }
+        assert!(endorsement_certificates(&[]).is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reports_are_asked_for_at_the_level_of_the_guest() {
+        let file = std::env::temp_dir().join(format!("cmt-guest-vmpl-{}", std::process::id()));
+        let shown = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            guest_vmpl(&file)
+        };
+        assert_eq!(shown("0\n"), 0);
+        assert_eq!(shown("2\n"), 2);
+        assert_eq!(shown("unknown\n"), 0);
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(guest_vmpl(&file), 0);
+    }
+
     // -- Phase 1 invariant-check tests (F9/F10/F11) --
     //
     // These tests exercise the invariant-check stage directly via the verifier
@@ -951,6 +1071,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn provider_fails_outside_sev_snp() {
+        // Skip if we're actually running in a SEV-SNP VM.
+        if std::path::Path::new("/dev/sev-guest").exists() {
+            return;
+        }
         let result = SevSnpProvider::new();
         assert!(
             result.is_err(),
