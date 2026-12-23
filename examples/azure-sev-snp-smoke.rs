@@ -12,7 +12,7 @@
 //! - VMPL == 0 (Azure paravisor quirk: CVM + paravisor both run at VMPL 0)
 //! - POLICY.DEBUG == 0
 //! - POLICY.MIGRATE_MA == 0
-//! - Valid cert chain (Milan ARK → ASK → VCEK)
+//! - Valid cert chain (ARK → ASK → VCEK of the host's processor generation)
 //! - REPORT_DATA[0..32] == SHA256(VarData) binding
 //!
 //! # Build / run (on the CVM)
@@ -22,8 +22,12 @@
 //! ```
 //!
 //! Exits 0 on success, non-zero on first failure.
+//!
+//! The processor generation is read from the report, not assumed: Azure has
+//! served the same VM size (DC4ads_v5) on Milan and on Genoa hosts.
 
 use confidential_ml_transport::attestation::azure_sev::{AzureSevSnpProvider, AzureSevSnpVerifier};
+use confidential_ml_transport::attestation::sev_errors::SnpProduct;
 use confidential_ml_transport::attestation::sev_policy::SnpVerifyPolicy;
 use confidential_ml_transport::{AttestationProvider, AttestationVerifier};
 
@@ -98,25 +102,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // ---- 5) Negative: pin to the wrong product (Genoa), expect rejection. ----
+    // ---- 5) Product pinning: exactly one single-product policy accepts. ----
     //
-    // DC4ads_v5 is Milan. Azure's Genoa CVMs (DCedsv5) use a different ARK,
-    // so pinning to Genoa on a Milan host should fail either at ARK-allowlist
-    // or Phase 4 product-binding. Either error is acceptable evidence.
-    let genoa_only = SnpVerifyPolicy {
-        accepted_products: vec![
-            confidential_ml_transport::attestation::sev_errors::SnpProduct::Genoa,
-        ],
-        ..SnpVerifyPolicy::production()
-    };
-    let genoa_verifier = AzureSevSnpVerifier::with_policy(genoa_only);
-    match genoa_verifier.verify(&doc).await {
-        Ok(_) => {
-            eprintln!("  [FAIL] Genoa-only policy accepted a Milan report — F8 pinning broken");
+    // A policy pinned to one processor generation must accept the report only
+    // for the generation of this host: a wrong pin fails either at the ARK
+    // allowlist or at product binding, and either error is acceptable
+    // evidence. The generation that is accepted is the host's.
+    let mut accepting = Vec::new();
+    for &product in SnpProduct::all() {
+        let pinned = SnpVerifyPolicy {
+            accepted_products: vec![product],
+            ..SnpVerifyPolicy::production()
+        };
+        match AzureSevSnpVerifier::with_policy(pinned).verify(&doc).await {
+            Ok(_) => {
+                println!("  [ok] {}-only policy accepts the report", product.name());
+                accepting.push(product);
+            }
+            Err(e) => println!(
+                "  [ok] {}-only policy rejects the report: {e}",
+                product.name()
+            ),
+        }
+    }
+    let host_product = match accepting.as_slice() {
+        [product] => *product,
+        [] => {
+            eprintln!(
+                "  [FAIL] no single-product policy accepts a report that the \
+                 all-products production policy accepted"
+            );
             std::process::exit(1);
         }
-        Err(e) => println!("  [ok] Genoa-only policy correctly rejected Milan report: {e}"),
-    }
+        several => {
+            let names: Vec<&str> = several.iter().map(|p| p.name()).collect();
+            eprintln!(
+                "  [FAIL] policies pinned to different products accept the same report \
+                 ({}) — product pinning broken",
+                names.join(", ")
+            );
+            std::process::exit(1);
+        }
+    };
+    println!("  [ok] host processor generation: {}", host_product.name());
 
     // ---- 6) Phase 5 F1: explicit TCB-binding on/off comparison. ----
     //
@@ -163,20 +191,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // ---- 7) Phase 6 F5: CRL-based revocation check. ----
     //
-    // Fetch the live Milan CRL from AMD KDS and feed it via policy.crl_der.
-    // Real Milan CRL today has no revoked entries, so verify must still pass.
+    // Fetch the live CRL of the host's generation from AMD KDS and feed it via
+    // policy.crl_der. A VCEK in service is not on it, so verify must still pass.
     // Exercises: CRL sig verify against ARK, time-window check, serial lookup.
-    let crl_url = "https://kdsintf.amd.com/vcek/v1/Milan/crl";
+    let crl_url = format!(
+        "https://kdsintf.amd.com/vcek/v1/{}/crl",
+        host_product.name()
+    );
+    let crl_path = std::env::temp_dir().join(format!("{}.crl", host_product.name().to_lowercase()));
     let resp = match std::process::Command::new("curl")
-        .args(["-sSfL", crl_url, "-o", "/tmp/milan.crl"])
+        .args(["-sSfL", crl_url.as_str(), "-o"])
+        .arg(&crl_path)
         .status()
     {
-        Ok(s) if s.success() => std::fs::read("/tmp/milan.crl").ok(),
+        Ok(s) if s.success() => std::fs::read(&crl_path).ok(),
         _ => None,
     };
     if let Some(crl_der) = resp {
         println!(
-            "  [ok] fetched Milan CRL from KDS ({} bytes)",
+            "  [ok] fetched {} CRL from KDS ({} bytes)",
+            host_product.name(),
             crl_der.len()
         );
         let with_crl = SnpVerifyPolicy {
@@ -186,7 +220,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let crl_verifier = AzureSevSnpVerifier::with_policy(with_crl);
         match crl_verifier.verify(&doc).await {
             Ok(_) => println!(
-                "  [ok] CRL-enabled verify succeeded — real Milan VCEK not in revoked list"
+                "  [ok] CRL-enabled verify succeeded — real {} VCEK not in revoked list",
+                host_product.name()
             ),
             Err(e) => {
                 eprintln!("  [FAIL] CRL-enabled verify rejected real Azure report: {e}");
