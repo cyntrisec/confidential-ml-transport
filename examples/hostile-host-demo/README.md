@@ -101,7 +101,7 @@ software are untrusted. The adversary can:
 | Prompt / input token IDs | Yes | Encoded as tensor, encrypted like any other |
 | Shutdown signaling | Yes | Shutdown frame payload is encrypted |
 | Message integrity | Yes | Poly1305 tag on every frame (16-byte MAC) |
-| Replay protection | Yes | Nonce derived from monotonic sequence counter |
+| Replay, reordering and removal of frames | Yes | Frames are accepted only in consecutive sequence order; the number is bound into the nonce and the authenticated data |
 | Session binding | Yes | Keys derived from X25519 + attestation-bound HKDF |
 
 ### What the Host Still Sees

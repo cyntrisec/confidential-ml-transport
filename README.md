@@ -84,7 +84,7 @@ client.send(Bytes::from("hello")).await?;
 - **Key material protection** — symmetric keys zeroized on drop, contributory DH check, domain-separated session ID
 - **Pluggable transports** — TCP and VSock backends via feature flags
 - **Pluggable attestation** — trait-based attestation provider/verifier, with mock, Nitro, SEV-SNP, Azure SEV-SNP, and TDX implementations
-- **Monotonic sequence enforcement** — replay protection on every decrypted message
+- **Strict in-order delivery** — every frame must carry exactly the next sequence number, so a repeated, reordered or removed message is detected
 - **Hardened handshake** — configurable timeout, mandatory public key binding, sequence validation, confirmation binds both keys
 - **Measurement verification** — verify PCR/measurement registers against expected values during handshake
 - **Connection retry** — exponential backoff with jitter for resilient connection establishment
@@ -312,6 +312,8 @@ tokio::spawn(run_client_proxy(client_config, client_provider, client_verifier));
 // Now any TCP client connecting to localhost:9000 gets transparent encryption
 ```
 
+A relayed connection ends normally only after an authenticated shutdown frame from the other proxy. If the encrypted leg fails, is cut, or a frame is missing, each proxy resets its plaintext connection (TCP RST) instead of closing it, so the application sees an error and cannot take a stream that was cut short for a complete one. Half-close is not supported: when either side finishes sending, the whole relayed connection is closed.
+
 ### Sending tensors
 
 ```rust
@@ -510,9 +512,9 @@ Test counts depend on features and environment:
 
 | Command | Tests | Notes |
 |---------|-------|-------|
-| `cargo test --features "mock,tcp,tdx"` | ~181 | Full suite without platform packages (110 lib + 70 integration + 1 doc-test). Proxy tests need socket permissions. |
-| `cargo test --features "mock,tcp"` | ~97 | Without TDX, Nitro, or SEV-SNP attestation tests |
-| `cargo test --all-features` | 317 passed + 6 ignored doc-tests | Requires system TSS2 headers for `azure-sev-snp` / `tss-esapi` |
+| `cargo test --features "mock,tcp,tdx"` | ~203 | Full suite without platform packages (115 lib + 87 integration + 1 doc-test). Proxy tests need socket permissions. |
+| `cargo test --features "mock,tcp"` | ~119 | Without TDX, Nitro, or SEV-SNP attestation tests |
+| `cargo test --all-features` | 338 passed + 6 ignored doc-tests | Requires system TSS2 headers for `azure-sev-snp` / `tss-esapi` |
 
 Some integration tests (proxy, session) bind TCP ports and may fail in sandboxed
 environments that restrict `SO_REUSEADDR` or ephemeral port binding. CI is the
@@ -618,7 +620,7 @@ See `benchmark_results/nitro_enclave/` for full data including raw measurements 
 | Key derivation | HKDF-SHA256 | Derive send/recv keys from shared secret + transcript |
 | Encryption | ChaCha20Poly1305 | Per-message AEAD with AAD = `version \|\| msg_type \|\| flags \|\| session_id \|\| sequence` |
 | Transcript | SHA256 | Bind session to attestation + public keys + nonces |
-| Replay protection | Monotonic u64 sequence | Reject any sequence <= last accepted |
+| Ordering, replay and loss detection | Consecutive sequence numbers | Accept only the next number in order, starting from 0: a lower number is a replay, a higher one means frames are missing |
 
 ## Security Hardening
 
@@ -632,6 +634,9 @@ The following security measures have been applied based on a comprehensive audit
 ### Channel Security
 - **All post-handshake frames encrypted** — Heartbeat, shutdown, and error frames are encrypted via AEAD, preventing traffic analysis and injection of unauthenticated control messages. Unencrypted frames in an established session are rejected.
 - **Unified sequence counters** — The AEAD sealer's internal sequence counter is used directly as the frame header sequence number, eliminating desynchronization between the wire format and cryptographic state.
+- **Strict ordering** — The receiver accepts only the next sequence number in order, starting from 0. A repeated or reordered frame is rejected with `CryptoError::SequenceReplay`, and a frame that arrives ahead of the expected number, because earlier frames were lost or withheld, with `CryptoError::SequenceGap`. A removed frame is noticed when the next frame or the end of the stream arrives.
+- **Authenticated end of stream** — The only orderly end of a stream is the encrypted shutdown frame (`Message::Shutdown`). A connection that ends without it is reported as `SessionError::Closed`, which callers should treat as an error, not as the end of the data.
+- **Interrupted sends keep the stream intact** — A frame is queued in the same step that takes its sequence number and leaves the queue only by being written. If a send future is dropped half-way, the rest of the frame is written before the next one; it is never skipped or sent in part.
 - **Bounded read buffer** — The read buffer enforces a maximum size to prevent memory exhaustion from oversized or malicious frames.
 
 ### Handshake Hardening
