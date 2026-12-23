@@ -85,7 +85,9 @@ impl SealingContext {
         flags: u8,
     ) -> Result<(Vec<u8>, u64), CryptoError> {
         let seq = self.sequence;
-        self.sequence = seq.checked_add(1).ok_or(CryptoError::NonceOverflow)?;
+        // Refuse before encrypting if there is no number left for the next
+        // frame, so the last nonce can never be used twice.
+        let next = seq.checked_add(1).ok_or(CryptoError::NonceOverflow)?;
 
         let nonce = build_nonce(seq);
         let aad = build_aad(
@@ -107,6 +109,10 @@ impl SealingContext {
             )
             .map_err(|_| CryptoError::SealFailed)?;
 
+        // The number is used up only once its frame exists. The receiver
+        // accepts consecutive numbers only, so a number consumed by a failed
+        // call would look like a missing frame and end the session.
+        self.sequence = next;
         Ok((ciphertext, seq))
     }
 
@@ -117,17 +123,23 @@ impl SealingContext {
 }
 
 /// Context for decrypting incoming messages.
+///
+/// Frames are accepted strictly in order: the first one must carry sequence
+/// number 0 and each following one exactly the previous number plus one. A
+/// peer or a middleman can therefore neither repeat, reorder nor silently
+/// remove a frame from the middle of the stream.
 pub struct OpeningContext {
     cipher: ChaCha20Poly1305,
     session_id: [u8; 32],
-    /// The last accepted sequence number. Next accepted must be > this.
-    last_sequence: Option<u64>,
+    /// The sequence number the next accepted frame must carry. `None` once
+    /// the counter space is exhausted.
+    next_sequence: Option<u64>,
 }
 
 impl Drop for OpeningContext {
     fn drop(&mut self) {
         self.session_id.zeroize();
-        self.last_sequence = None;
+        self.next_sequence = None;
         // ChaCha20Poly1305 does not impl Zeroize. Wipe the cipher state using
         // volatile byte stores so the compiler cannot elide the scrub.
         unsafe { wipe_value_volatile(&mut self.cipher) };
@@ -141,11 +153,17 @@ impl OpeningContext {
         Self {
             cipher,
             session_id,
-            last_sequence: None,
+            next_sequence: Some(0),
         }
     }
 
-    /// Decrypt a ciphertext payload. Enforces monotonic sequence numbers.
+    /// Decrypt a ciphertext payload. Enforces strict in-order delivery.
+    ///
+    /// `sequence` must be exactly the next number in order, starting from 0.
+    /// A lower number is rejected as [`CryptoError::SequenceReplay`], a higher
+    /// one as [`CryptoError::SequenceGap`] (frames in between never arrived).
+    /// A rejected frame does not advance the expected number, so the missing
+    /// frame is still accepted if it arrives afterwards.
     ///
     /// `msg_type` and `flags` must match the values used during encryption;
     /// any mismatch (e.g., attacker flipping the frame type) will cause AEAD
@@ -157,14 +175,20 @@ impl OpeningContext {
         msg_type: u8,
         flags: u8,
     ) -> Result<Vec<u8>, CryptoError> {
-        // Monotonic sequence enforcement.
-        if let Some(last) = self.last_sequence {
-            if sequence <= last {
-                return Err(CryptoError::SequenceReplay {
-                    received: sequence,
-                    expected: last,
-                });
-            }
+        // Strict ordering: accept exactly the next sequence number.
+        let expected = self.next_sequence.ok_or(CryptoError::NonceOverflow)?;
+        if sequence < expected {
+            return Err(CryptoError::SequenceReplay {
+                received: sequence,
+                // The last accepted number, as this variant has always reported.
+                expected: expected - 1,
+            });
+        }
+        if sequence > expected {
+            return Err(CryptoError::SequenceGap {
+                received: sequence,
+                expected,
+            });
         }
 
         let nonce = build_nonce(sequence);
@@ -187,7 +211,7 @@ impl OpeningContext {
             )
             .map_err(|_| CryptoError::OpenFailed)?;
 
-        self.last_sequence = Some(sequence);
+        self.next_sequence = sequence.checked_add(1);
         Ok(plaintext)
     }
 }
@@ -259,8 +283,115 @@ mod tests {
         let flags = 0x01;
         let (ciphertext, _seq) = sealer.seal(b"secret", msg_type, flags).unwrap();
 
+        // A number ahead of the expected one is refused before any decryption.
         let result = opener.open(&ciphertext, 999, msg_type, flags);
+        assert!(matches!(
+            result,
+            Err(CryptoError::SequenceGap {
+                received: 999,
+                expected: 0
+            })
+        ));
+    }
+
+    /// The sequence number is part of the nonce and of the authenticated data:
+    /// a frame relabelled with the number the receiver expects does not open.
+    #[test]
+    fn relabelled_sequence_fails_authentication() {
+        let key = test_key();
+        let sid = test_session_id();
+
+        let mut sealer = SealingContext::new(&key, sid);
+        let mut opener = OpeningContext::new(&key, sid);
+
+        let msg_type = 0x02;
+        let flags = 0x01;
+        let (_ct0, seq0) = sealer.seal(b"first", msg_type, flags).unwrap();
+        let (ct1, _seq1) = sealer.seal(b"second", msg_type, flags).unwrap();
+
+        // Present the second frame under the first frame's number.
+        let result = opener.open(&ct1, seq0, msg_type, flags);
         assert!(matches!(result, Err(CryptoError::OpenFailed)));
+    }
+
+    #[test]
+    fn first_frame_must_carry_sequence_zero() {
+        let key = test_key();
+        let sid = test_session_id();
+
+        let mut sealer = SealingContext::new(&key, sid);
+        let mut opener = OpeningContext::new(&key, sid);
+
+        let msg_type = 0x02;
+        let flags = 0x01;
+        let (ct0, seq0) = sealer.seal(b"first", msg_type, flags).unwrap();
+        let (ct1, seq1) = sealer.seal(b"second", msg_type, flags).unwrap();
+
+        // The first frame was withheld: the second one must not be accepted.
+        let result = opener.open(&ct1, seq1, msg_type, flags);
+        assert!(matches!(
+            result,
+            Err(CryptoError::SequenceGap {
+                received: 1,
+                expected: 0
+            })
+        ));
+
+        // Nothing was accepted, so the stream can still be read in order.
+        assert_eq!(opener.open(&ct0, seq0, msg_type, flags).unwrap(), b"first");
+        assert_eq!(opener.open(&ct1, seq1, msg_type, flags).unwrap(), b"second");
+    }
+
+    #[test]
+    fn gap_rejected() {
+        let key = test_key();
+        let sid = test_session_id();
+
+        let mut sealer = SealingContext::new(&key, sid);
+        let mut opener = OpeningContext::new(&key, sid);
+
+        let msg_type = 0x02;
+        let flags = 0x01;
+        let (ct0, seq0) = sealer.seal(b"first", msg_type, flags).unwrap();
+        let (ct1, seq1) = sealer.seal(b"second", msg_type, flags).unwrap();
+        let (ct2, seq2) = sealer.seal(b"third", msg_type, flags).unwrap();
+
+        opener.open(&ct0, seq0, msg_type, flags).unwrap();
+
+        // The second frame is missing.
+        let result = opener.open(&ct2, seq2, msg_type, flags);
+        assert!(matches!(
+            result,
+            Err(CryptoError::SequenceGap {
+                received: 2,
+                expected: 1
+            })
+        ));
+
+        // The refused frame did not move the expected number.
+        assert_eq!(opener.open(&ct1, seq1, msg_type, flags).unwrap(), b"second");
+        assert_eq!(opener.open(&ct2, seq2, msg_type, flags).unwrap(), b"third");
+    }
+
+    #[test]
+    fn failed_authentication_does_not_advance_the_sequence() {
+        let key = test_key();
+        let sid = test_session_id();
+
+        let mut sealer = SealingContext::new(&key, sid);
+        let mut opener = OpeningContext::new(&key, sid);
+
+        let msg_type = 0x02;
+        let flags = 0x01;
+        let (ct0, seq0) = sealer.seal(b"first", msg_type, flags).unwrap();
+
+        let mut forged = ct0.clone();
+        forged[0] ^= 0xFF;
+        let result = opener.open(&forged, seq0, msg_type, flags);
+        assert!(matches!(result, Err(CryptoError::OpenFailed)));
+
+        // The genuine frame with the same number is still accepted.
+        assert_eq!(opener.open(&ct0, seq0, msg_type, flags).unwrap(), b"first");
     }
 
     #[test]
@@ -280,7 +411,13 @@ mod tests {
         opener.open(&ct1, seq1, msg_type, flags).unwrap();
 
         let result = opener.open(&ct0, seq0, msg_type, flags);
-        assert!(matches!(result, Err(CryptoError::SequenceReplay { .. })));
+        assert!(matches!(
+            result,
+            Err(CryptoError::SequenceReplay {
+                received: 0,
+                expected: 1
+            })
+        ));
     }
 
     #[test]

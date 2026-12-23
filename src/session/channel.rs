@@ -1,4 +1,4 @@
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::codec::{Decoder, Encoder};
 use zeroize::Zeroize;
@@ -20,6 +20,10 @@ use super::SessionConfig;
 
 /// Margin added to max_payload_size for the read buffer bound.
 const READ_BUF_MARGIN: usize = HEADER_SIZE + 4096;
+
+/// Capacity above which the write buffer is released once it has been drained,
+/// so one large frame does not pin its allocation for the life of the channel.
+const WRITE_BUF_RETAIN: usize = 64 * 1024;
 
 /// A high-level message received from a secure channel.
 #[derive(Debug)]
@@ -73,6 +77,9 @@ impl ChannelTiming {
 /// - The current handshake performs mutual attestation: both the initiator and
 ///   responder send attestation documents and verify each other's identity.
 ///   Both sides receive `peer_attestation: Some(verified)`.
+/// - Frames are accepted strictly in order. A repeated, reordered or missing
+///   frame makes [`recv`](Self::recv) fail; see [`recv`](Self::recv) for how
+///   the end of a stream is told apart from a cut connection.
 /// - This channel authenticates the data stream but does not bind to a specific
 ///   transport address (IP, VSock CID). A transport-level identity check should
 ///   be performed separately if required.
@@ -81,6 +88,12 @@ pub struct SecureChannel<T> {
     sealer: SealingContext,
     opener: OpeningContext,
     read_buf: BytesMut,
+    /// Sealed frames that are not yet fully written to the transport. A frame
+    /// enters this buffer in the same step that consumes its sequence number
+    /// and leaves it only by being written, so the numbers on the wire never
+    /// skip and a frame is never sent in part, even when the caller drops a
+    /// send future half-way.
+    write_buf: BytesMut,
     codec: FrameCodec,
     #[allow(dead_code)]
     config: SessionConfig,
@@ -128,6 +141,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> SecureChannel<T> {
             sealer,
             opener,
             read_buf: residual,
+            write_buf: BytesMut::new(),
             codec: FrameCodec::with_max_payload_size(config.max_payload_size),
             config,
             peer_attestation,
@@ -202,6 +216,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> SecureChannel<T> {
             sealer,
             opener,
             read_buf: residual,
+            write_buf: BytesMut::new(),
             codec: FrameCodec::with_max_payload_size(config.max_payload_size),
             config,
             peer_attestation,
@@ -299,24 +314,55 @@ impl<T: AsyncRead + AsyncWrite + Unpin> SecureChannel<T> {
     }
 
     /// Send an encrypted data payload.
+    ///
+    /// # Cancel safety
+    ///
+    /// If the returned future is dropped before it completes, the frame is not
+    /// lost and not cut in half: it stays queued and is written, in order,
+    /// ahead of whatever is sent next on this channel. The peer may therefore
+    /// still receive a message whose send was abandoned. The same holds for
+    /// [`send_tensor`](Self::send_tensor), [`heartbeat`](Self::heartbeat) and
+    /// [`shutdown`](Self::shutdown).
     pub async fn send(&mut self, payload: Bytes) -> Result<(), Error> {
-        let frame = self.seal_frame(FrameType::Data, &payload, 0)?;
-        self.send_frame(frame).await
+        self.flush_write_buf().await?;
+        self.queue_frame(FrameType::Data, &payload, 0)?;
+        self.flush_write_buf().await
     }
 
     /// Send an encrypted tensor.
+    ///
+    /// Cancel safety: see [`send`](Self::send).
     pub async fn send_tensor(&mut self, tensor: TensorRef<'_>) -> Result<(), Error> {
+        self.flush_write_buf().await?;
         let mut tensor_buf = BytesMut::new();
         tensor.encode(&mut tensor_buf)?;
-        let frame = self.seal_frame(FrameType::Tensor, &tensor_buf, Flags::TENSOR_PAYLOAD)?;
+        let queued = self.queue_frame(FrameType::Tensor, &tensor_buf, Flags::TENSOR_PAYLOAD);
         // Zeroize the plaintext tensor buffer before it is dropped.
         tensor_buf.as_mut().zeroize();
-        self.send_frame(frame).await
+        queued?;
+        self.flush_write_buf().await
     }
 
     /// Receive a message from the channel.
     ///
     /// All post-handshake frames must be encrypted. Unencrypted frames are rejected.
+    ///
+    /// Frames are accepted strictly in order. If a frame was repeated,
+    /// reordered or removed on the way, this returns
+    /// [`CryptoError::SequenceReplay`](crate::error::CryptoError::SequenceReplay)
+    /// or [`CryptoError::SequenceGap`](crate::error::CryptoError::SequenceGap)
+    /// when the out-of-order frame arrives; that frame is discarded.
+    ///
+    /// The only authenticated end of a stream is [`Message::Shutdown`]. If the
+    /// connection ends without it, this returns
+    /// [`SessionError::Closed`]: the peer went away or the connection was cut,
+    /// and frames sent last may be missing. Treat that as an error, not as a
+    /// normal end of data.
+    ///
+    /// # Cancel safety
+    ///
+    /// This method is cancel safe: bytes already read stay buffered in the
+    /// channel and are used by the next call.
     pub async fn recv(&mut self) -> Result<Message, Error> {
         let frame = self.recv_frame().await?;
 
@@ -366,21 +412,65 @@ impl<T: AsyncRead + AsyncWrite + Unpin> SecureChannel<T> {
     }
 
     /// Send an encrypted shutdown frame to the peer.
+    ///
+    /// Cancel safety: see [`send`](Self::send).
     pub async fn shutdown(&mut self) -> Result<(), Error> {
-        let frame = self.seal_frame(FrameType::Shutdown, &[], 0)?;
-        self.send_frame(frame).await
+        self.flush_write_buf().await?;
+        self.queue_frame(FrameType::Shutdown, &[], 0)?;
+        self.flush_write_buf().await
     }
 
     /// Send an encrypted heartbeat frame.
+    ///
+    /// Cancel safety: see [`send`](Self::send).
     pub async fn heartbeat(&mut self) -> Result<(), Error> {
-        let frame = self.seal_frame(FrameType::Heartbeat, &[], 0)?;
-        self.send_frame(frame).await
+        self.flush_write_buf().await?;
+        self.queue_frame(FrameType::Heartbeat, &[], 0)?;
+        self.flush_write_buf().await
     }
 
-    async fn send_frame(&mut self, frame: Frame) -> Result<(), Error> {
-        let mut buf = BytesMut::new();
-        self.codec.encode(frame, &mut buf).map_err(Error::Frame)?;
-        self.transport.write_all(&buf).await.map_err(Error::Io)?;
+    /// Seal a frame and append it to the write buffer.
+    ///
+    /// Deliberately not `async`: taking the next sequence number and queuing
+    /// the frame that carries it happen in one step that cannot be interrupted.
+    /// The receiver accepts only consecutive numbers, so a number that was
+    /// used up without its frame reaching the wire would end the session.
+    fn queue_frame(
+        &mut self,
+        msg_type: FrameType,
+        plaintext: &[u8],
+        extra_flags: u8,
+    ) -> Result<(), Error> {
+        let frame = self.seal_frame(msg_type, plaintext, extra_flags)?;
+        // `FrameCodec::encode` only appends; it has no failure path.
+        self.codec
+            .encode(frame, &mut self.write_buf)
+            .map_err(Error::Frame)
+    }
+
+    /// Write out everything in the write buffer, then flush the transport.
+    ///
+    /// Cancel safe: each `write` either hands some bytes to the transport, and
+    /// exactly those are removed from the buffer, or hands over nothing. A
+    /// dropped future leaves the rest queued for the next call.
+    async fn flush_write_buf(&mut self) -> Result<(), Error> {
+        while !self.write_buf.is_empty() {
+            let n = self
+                .transport
+                .write(&self.write_buf)
+                .await
+                .map_err(Error::Io)?;
+            if n == 0 {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "transport accepted no bytes",
+                )));
+            }
+            self.write_buf.advance(n);
+        }
+        if self.write_buf.capacity() > WRITE_BUF_RETAIN {
+            self.write_buf = BytesMut::new();
+        }
         self.transport.flush().await.map_err(Error::Io)?;
         Ok(())
     }
