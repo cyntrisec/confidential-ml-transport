@@ -188,11 +188,19 @@ fn derive_session_id(transcript_hash: &[u8; 32]) -> Result<[u8; 32], crate::erro
     Ok(session_id)
 }
 
-/// Verify an attestation document: check signature, public key binding, and measurements.
+/// Verify what a peer's attestation is bound to: its public key, the nonce, and the
+/// measurements. The signature has already been checked by the `AttestationVerifier`.
+///
+/// `expected_nonce` is the nonce the attestation has to carry:
+/// - the initiator passes the nonce it generated for this handshake, so an attestation
+///   made before the initiator chose that nonce is refused;
+/// - the responder passes the nonce from the initiator's hello. The initiator speaks
+///   first and has no nonce of the responder to attest, so this ties the attestation
+///   to its hello but does not show when it was made.
 fn verify_attestation(
     verified: &VerifiedAttestation,
     peer_pk_bytes: &[u8; 32],
-    peer_nonce_bytes: &[u8; 32],
+    expected_nonce: &[u8; 32],
     expected_measurements: Option<&ExpectedMeasurements>,
     role: &str,
 ) -> Result<(), crate::error::Error> {
@@ -208,12 +216,10 @@ fn verify_attestation(
         }
     }
 
-    // Verify the attestation binds the peer's handshake nonce. The hello nonce is
-    // part of the key transcript; accepting an attestation that omits or changes
-    // it would let stale evidence be replayed into a fresh handshake.
+    // Verify the attestation binds the expected nonce (mandatory).
     match verified.nonce {
         Some(ref att_nonce) => {
-            if att_nonce.as_slice() != peer_nonce_bytes.as_slice() {
+            if att_nonce.as_slice() != expected_nonce.as_slice() {
                 return Err(AttestError::VerificationFailed("nonce mismatch".into()).into());
             }
         }
@@ -319,8 +325,8 @@ fn validate_handshake_frame(
 /// Run the initiator (client) side of the handshake.
 ///
 /// The initiator sends its own attestation document in Msg1 and verifies the
-/// responder's attestation in Msg2. Both sides receive
-/// `peer_attestation: Some(verified)`.
+/// responder's attestation in Msg2, which must carry the nonce sent in Msg1.
+/// Both sides receive `peer_attestation: Some(verified)`.
 ///
 /// Individual frame reads are not independently timed; the caller is expected
 /// to wrap this function in a `tokio::time::timeout` (which `SecureChannel`
@@ -335,7 +341,7 @@ pub async fn initiate<T: AsyncRead + AsyncWrite + Unpin>(
     let nonce: [u8; 32] = OsRng.gen();
     let pk_bytes = keypair.public.to_bytes();
 
-    // Generate our attestation binding our public key.
+    // Generate our attestation binding our public key and our nonce.
     let our_att_doc = provider
         .attest(None, Some(&nonce), Some(&pk_bytes))
         .await
@@ -360,6 +366,15 @@ pub async fn initiate<T: AsyncRead + AsyncWrite + Unpin>(
 
     let (resp_pk_bytes, resp_nonce, resp_att_doc) = parse_responder_hello(&resp_frame.payload)?;
 
+    // Our own attestation carries the nonce we are about to look for, so our own
+    // hello must not come back as the answer.
+    if resp_pk_bytes == pk_bytes {
+        return Err(SessionError::HandshakeFailed(
+            "responder hello carries our own public key".into(),
+        )
+        .into());
+    }
+
     // Step 3: Verify responder's attestation.
     let verified = verifier.verify(&resp_att_doc).await.map_err(|e| {
         tracing::warn!("responder attestation verification failed: {e}");
@@ -376,10 +391,12 @@ pub async fn initiate<T: AsyncRead + AsyncWrite + Unpin>(
         "peer attestation measurements"
     );
 
+    // The responder must have attested the nonce we generated above. Its own nonce
+    // is covered by the transcript.
     verify_attestation(
         &verified,
         &resp_pk_bytes,
-        &resp_nonce,
+        &nonce,
         expected_measurements,
         "initiator",
     )?;
@@ -420,7 +437,7 @@ pub async fn initiate<T: AsyncRead + AsyncWrite + Unpin>(
 /// Run the responder (server) side of the handshake.
 ///
 /// The responder verifies the initiator's attestation from Msg1 and sends its
-/// own attestation in Msg2. Both sides receive
+/// own attestation in Msg2, made over the initiator's nonce. Both sides receive
 /// `peer_attestation: Some(verified)`.
 ///
 /// Individual frame reads are not independently timed; the caller is expected
@@ -466,9 +483,10 @@ pub async fn respond<T: AsyncRead + AsyncWrite + Unpin>(
     let nonce: [u8; 32] = OsRng.gen();
     let pk_bytes = keypair.public.to_bytes();
 
-    // Step 2: Generate our attestation binding our public key.
+    // Step 2: Generate our attestation binding our public key and the initiator's
+    // nonce. Our own nonce is covered by the transcript.
     let att_doc = provider
-        .attest(None, Some(&nonce), Some(&pk_bytes))
+        .attest(None, Some(&init_nonce), Some(&pk_bytes))
         .await
         .map_err(|e| {
             tracing::warn!("responder attestation generation failed: {e}");

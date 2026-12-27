@@ -60,6 +60,13 @@ pub enum CryptoError {
     #[error("sequence number replay: received {received}, expected > {expected}")]
     SequenceReplay { received: u64, expected: u64 },
 
+    /// A frame arrived with a higher sequence number than the next one in
+    /// order: one or more frames were lost or withheld on the way.
+    #[error(
+        "sequence number gap: received {received}, expected {expected}; one or more frames are missing"
+    )]
+    SequenceGap { received: u64, expected: u64 },
+
     #[error("invalid key length: expected {expected}, got {actual}")]
     InvalidKeyLength { expected: usize, actual: usize },
 

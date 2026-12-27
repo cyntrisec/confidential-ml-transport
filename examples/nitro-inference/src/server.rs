@@ -74,17 +74,25 @@ async fn main() -> Result<()> {
 
         loop {
             let (stream, peer) = listener.accept().await?;
-            stream.set_nodelay(true)?;
             tracing::info!("accepted connection from {peer}");
+            if let Err(e) = stream.set_nodelay(true) {
+                tracing::warn!("connection from {peer} dropped: {e}");
+                continue;
+            }
 
-            handle_connection(
+            // One client's failure (a refused handshake, a broken connection)
+            // must not stop the server for everybody after it.
+            if let Err(e) = handle_connection(
                 stream,
                 provider.as_ref(),
                 verifier.as_ref(),
                 config.clone(),
                 &embedding_model,
             )
-            .await?;
+            .await
+            {
+                tracing::warn!("connection from {peer} ended with an error: {e:#}");
+            }
         }
     }
 
@@ -98,14 +106,19 @@ async fn main() -> Result<()> {
                 confidential_ml_transport::transport::vsock::accept(&mut listener).await?;
             tracing::info!("accepted vsock connection from {:?}", peer);
 
-            handle_connection(
+            // One client's failure (a refused handshake, a broken connection)
+            // must not stop the server for everybody after it.
+            if let Err(e) = handle_connection(
                 stream,
                 provider.as_ref(),
                 verifier.as_ref(),
                 config.clone(),
                 &embedding_model,
             )
-            .await?;
+            .await
+            {
+                tracing::warn!("connection from {:?} ended with an error: {e:#}", peer);
+            }
         }
     }
 }

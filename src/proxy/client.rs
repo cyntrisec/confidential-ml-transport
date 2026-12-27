@@ -92,6 +92,30 @@ async fn handle_client_connection(
     enclave_addr: SocketAddr,
     config: SessionConfig,
 ) -> Result<(), Error> {
+    let relayed =
+        relay_client_connection(&mut local, provider, verifier, enclave_addr, config).await;
+
+    if relayed.is_err() {
+        // The enclave could not be reached or attested, or the encrypted side
+        // failed or was cut without an authenticated shutdown. A normal close
+        // here would look like a complete answer to the local application;
+        // reset the connection instead.
+        super::abort_plaintext(&local);
+    }
+
+    relayed
+}
+
+/// Connect to the enclave and relay one local connection. `Ok` only when the
+/// stream ended in an orderly way: the enclave sent an authenticated shutdown
+/// frame, or the local application finished and our shutdown frame went out.
+async fn relay_client_connection(
+    local: &mut TcpStream,
+    provider: &dyn AttestationProvider,
+    verifier: &dyn AttestationVerifier,
+    enclave_addr: SocketAddr,
+    config: SessionConfig,
+) -> Result<(), Error> {
     // Connect to the enclave and perform handshake (mutual attestation).
     let enclave_stream = TcpStream::connect(enclave_addr).await.map_err(Error::Io)?;
     enclave_stream.set_nodelay(true).ok();
@@ -110,15 +134,15 @@ async fn handle_client_connection(
                 match n {
                     Ok(0) => {
                         tracing::debug!("local client disconnected");
-                        channel.shutdown().await.ok();
-                        break;
+                        channel.shutdown().await?;
+                        return Ok(());
                     }
                     Ok(n) => {
                         channel.send(Bytes::copy_from_slice(&buf[..n])).await?;
                     }
                     Err(e) => {
                         tracing::debug!(error = %e, "local read error");
-                        break;
+                        return Err(Error::Io(e));
                     }
                 }
             }
@@ -131,17 +155,15 @@ async fn handle_client_connection(
                     }
                     Ok(Message::Shutdown) => {
                         tracing::debug!("enclave sent shutdown");
-                        break;
+                        return Ok(());
                     }
                     Ok(_) => {} // ignore heartbeats, etc.
                     Err(e) => {
                         tracing::debug!(error = %e, "channel recv error");
-                        break;
+                        return Err(e);
                     }
                 }
             }
         }
     }
-
-    Ok(())
 }

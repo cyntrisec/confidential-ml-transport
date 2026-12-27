@@ -19,7 +19,9 @@ pub const MAGIC: u16 = 0xCF4D;
 ///   documents. Transcript binds both attestation hashes.
 /// - v4: Transcript hash uses explicit labeled framing for future-proof domain
 ///   separation instead of relying on implicit fixed-width concatenation.
-pub const PROTOCOL_VERSION: u8 = 4;
+/// - v5: The responder's attestation carries the initiator's nonce. Message layout
+///   and transcript are unchanged.
+pub const PROTOCOL_VERSION: u8 = 5;
 
 /// Fixed header size in bytes.
 pub const HEADER_SIZE: usize = 13;

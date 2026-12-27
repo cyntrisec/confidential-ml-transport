@@ -7,15 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-27
+
+**Upgrade both ends of a connection together.** The handshake version changed (see Changed below), so a peer on 0.6.2 or earlier and a peer on 0.7.0 cannot open a session with each other. The frame layout is the same.
+
 ### Security
 
+- **Removed messages are now detected.** `SecureChannel` accepted any sequence number higher than the last one, so a party on the wire could remove whole encrypted messages from a session without the receiver noticing; repeated, reordered and altered messages were already rejected. Frames are now accepted only in consecutive order, starting from 0. A frame that arrives ahead of the expected number is rejected with the new `CryptoError::SequenceGap`. The receiver notices a removal when the next frame or the end of the connection arrives; if the last message is withheld and the connection stays open, it only sees silence, so keep a timeout on what you wait for. All earlier releases are affected. Reported by Lei Peng, National University of Singapore (NUS) ([90ICEDA](https://github.com/90ICEDA)).
+- **The responder's attestation is now tied to this handshake.** Until now the responder attested a nonce of its own choice. The initiator could therefore not tell evidence made for this handshake from evidence recorded earlier, except by a signed time where the evidence carries one. The 0.6.1 entry on nonce binding claimed more than that. The secrecy of a session did not depend on it: completing a handshake still needed the private key that the evidence names. The change is the new handshake version under Changed below. Found in our own review.
+- **Interrupted sends no longer damage the stream.** If a `send`, `send_tensor`, `heartbeat` or `shutdown` future was dropped before it finished, the frame could be left half-written, or its sequence number used up with nothing written. The frame now stays queued and is written, in order, before the next one.
+- **The transparent proxy no longer turns a failed connection into a normal end of stream.** When the encrypted leg fails, is cut, or a frame is missing, both proxies now reset the plaintext connection instead of closing it, so the application behind the proxy sees an error.
 - Updated the workspace lockfile to patched releases of `openssl`, `rustls`, `rustls-webpki`, `webpki-roots`, `webpki-root-certs` and `time`, and moved the `nitro-inference` example to Candle 0.11, which replaces `zip` 7 with `zip` 9. `cargo audit` reports no vulnerabilities for the workspace (23 before) or the fuzz harness. The published crate's own dependency requirements are unchanged, and dependencies of its default-feature build still support Rust 1.75.
 - Refreshed the fuzz-harness lockfile to patched dependency releases and added RustSec audits for both the published crate and the fuzz harness.
 - CI now enforces the checked-in dependency resolution for build, test, lint, documentation, and fuzz-lock validation jobs.
 
+### Changed
+
+- **Handshake protocol version: 4 -> 5.** Not compatible with earlier releases. The responder's attestation now carries the nonce from the initiator's hello, and the initiator compares it with the nonce it generated for this handshake. The responder's own nonce stays bound through the transcript. Message layout and transcript are unchanged. A peer that still speaks version 4 is refused at its first frame with `FrameError::UnsupportedVersion`.
+- A responder hello that carries the initiator's own public key is now rejected.
+- Code that calls `OpeningContext::open` directly must now present sequence numbers 0, 1, 2 and so on.
+- `AttestationProvider::attest`: the documentation now states what the handshake relies on, namely that the nonce is bound as given. The built-in providers already do this. A custom provider that ignores the nonce or returns a stored document fails the handshake, as before.
+
+### Fixed
+
+- `SevSnpProvider`: its reports are accepted by `SevSnpVerifier` on Google Cloud. Until now handshakes with a Google Cloud SEV-SNP VM failed, for two reasons. The host adds an entry of its own to the certificate table of the report, an endorsement of its firmware, and the provider passed the whole table on where the verifier expects certificates; it now passes on the ARK, ASK, VCEK and VLEK entries only. And the reports were asked for at privilege level (VMPL) 1, the default of the `sev` crate, while the verifier's default policy accepts level 0; they are now asked for at the level the guest runs at, normally 0. **If you set `require_vmpl: Some(1)` to accept reports of this provider, go back to the default, `Some(0)`.**
+- `AzureSevSnpProvider`: attestation requests now wait for each other. The vTPM of an Azure CVM serves one request at a time: a report keeps `/dev/tpm0` open for 3 to 4 seconds, and nobody else can open it meanwhile. Calls to `attest()` made at the same moment collided: with 2, 4 and 8 calls at once, one succeeded per round and the others ended with `failed to get HCL report via vTPM: tpm error`. Requests of one process now take turns, and `AzureSevSnpProvider::new()` no longer fails while one of them is running. A request that finds the vTPM in use by another program waits for it, and a report that comes back with another program's data (possible when that program goes through `/dev/tpmrm0`) is asked for again instead of being sent to the peer, both for up to 10 seconds. A handshake that waits for its turn longer than its `handshake_timeout` still fails.
+- `AzureSevSnpProvider`: making a report no longer holds up an async thread for more than 3 seconds. The vTPM exchange and the certificate request run on tokio's blocking pool, and each step of the certificate request may take at most 10 seconds (it had no limit).
+- `azure-sev-snp-smoke` example: no longer assumes a Milan host. Azure serves the same VM size on Milan and on Genoa, and on Genoa the example stopped with "F8 pinning broken" although nothing was wrong. It now pins each supported processor generation in turn, expects exactly one to accept the report, and fetches that generation's CRL.
+- `nitro-inference` example: the builder image uses Rust 1.95. The pinned 1.93 could not compile `candle-core` 0.11.1 (needs 1.94), so the image had not been buildable since that dependency update.
+- `nitro-inference` example: the server keeps serving after a client whose handshake fails. The error used to leave the accept loop and end the process, which in an enclave ends the enclave.
+
 ### Documentation
 
 - Updated the all-features test count after the latest regression test addition.
+- The README and the security design notes now say what the attestation of each side proves about time, and that it names the code and not the machine.
+- The table of attestation implementations no longer names Azure for `SevSnpProvider` and `TdxProvider`: Azure confidential VMs do not offer the interfaces those two read. `AzureSevSnpProvider` covers Azure's AMD VMs; there is no provider for its Intel VMs.
 
 ## [0.6.2] - 2026-09-17
 
@@ -228,6 +254,7 @@ Initial release.
 - Session retry with exponential backoff.
 - Measurement/PCR verification.
 
+[0.7.0]: https://github.com/cyntrisec/confidential-ml-transport/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/cyntrisec/confidential-ml-transport/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/cyntrisec/confidential-ml-transport/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/cyntrisec/confidential-ml-transport/compare/v0.5.0...v0.6.0

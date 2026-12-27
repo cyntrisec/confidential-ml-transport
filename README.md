@@ -84,7 +84,7 @@ client.send(Bytes::from("hello")).await?;
 - **Key material protection** — symmetric keys zeroized on drop, contributory DH check, domain-separated session ID
 - **Pluggable transports** — TCP and VSock backends via feature flags
 - **Pluggable attestation** — trait-based attestation provider/verifier, with mock, Nitro, SEV-SNP, Azure SEV-SNP, and TDX implementations
-- **Monotonic sequence enforcement** — replay protection on every decrypted message
+- **Strict in-order delivery** — every frame must carry exactly the next sequence number, so a repeated, reordered or removed message is detected
 - **Hardened handshake** — configurable timeout, mandatory public key binding, sequence validation, confirmation binds both keys
 - **Measurement verification** — verify PCR/measurement registers against expected values during handshake
 - **Connection retry** — exponential backoff with jitter for resilient connection establishment
@@ -98,7 +98,7 @@ client.send(Bytes::from("hello")).await?;
  0                   1                   2                   3
  0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|         magic (0xCF4D)        |  version (4)  |   msg_type    |
+|         magic (0xCF4D)        |  version (5)  |   msg_type    |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 |    flags      |                  sequence                     |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
@@ -135,11 +135,13 @@ A 3-message protocol establishes an encrypted session:
      [session established, encrypted data flows]
 ```
 
-1. Client sends its ephemeral X25519 public key, nonce, and attestation document binding that key
-2. Server verifies the client attestation, then responds with its public key, nonce, and attestation document binding its key
+1. Client sends its ephemeral X25519 public key, nonce, and attestation document binding both
+2. Server verifies the client attestation, then responds with its public key, nonce, and an attestation document binding its key and the client's nonce
 3. Client verifies the server attestation, both sides derive session keys, and the client sends a confirmation hash proving key agreement
 
 Session keys are derived via HKDF-SHA256 from the X25519 shared secret, salted with a transcript hash that binds both attestation hashes, both ephemeral public keys, both nonces, and the protocol version using explicit labeled framing.
+
+The client accepts only an attestation that carries the nonce it has just sent, so the server's evidence was produced for this handshake. The client speaks first and has no nonce of the server to attest: its own evidence shows which code holds its key, not when that evidence was produced.
 
 ## Usage
 
@@ -312,6 +314,8 @@ tokio::spawn(run_client_proxy(client_config, client_provider, client_verifier));
 // Now any TCP client connecting to localhost:9000 gets transparent encryption
 ```
 
+A relayed connection ends normally only after an authenticated shutdown frame from the other proxy. If the encrypted leg fails, is cut, or a frame is missing, each proxy resets its plaintext connection (TCP RST) instead of closing it, so the application sees an error instead of a normal end. Half-close is not supported: when either side finishes sending, the whole relayed connection is closed. An application that closes its own sending side and then waits for the reply is therefore not covered: it can see a normal end before the reply is complete.
+
 ### Sending tensors
 
 ```rust
@@ -389,6 +393,8 @@ let mut client = SecureChannel::connect_with_attestation(
 
 > **Requires feature `sev-snp`:** `cargo add confidential-ml-transport --features sev-snp`
 
+`SevSnpProvider` reads reports from `/dev/sev-guest`. Tested on GCP `n2d-standard-4` Confidential VMs (AMD Milan). It needs access to that device, which usually means root.
+
 ```rust
 use std::collections::BTreeMap;
 use confidential_ml_transport::{
@@ -454,9 +460,20 @@ Built-in attestation implementations:
 | Provider/Verifier | Feature | TEE Platform |
 |---|---|---|
 | `NitroProvider` / `NitroVerifier` | `nitro` | AWS Nitro Enclaves |
-| `SevSnpProvider` / `SevSnpVerifier` | `sev-snp` | AMD SEV-SNP (Azure, GCP) |
+| `SevSnpProvider` / `SevSnpVerifier` | `sev-snp` | AMD SEV-SNP with `/dev/sev-guest` (GCP) |
 | `AzureSevSnpProvider` / `AzureSevSnpVerifier` | `azure-sev-snp` | Azure CVM HCL-backed SEV-SNP |
-| `TdxProvider` / `TdxVerifier` | `tdx` | Intel TDX (GCP, Azure) |
+| `TdxProvider` / `TdxVerifier` | `tdx` | Intel TDX with configfs-tsm (GCP) |
+
+Azure confidential VMs run under a paravisor and offer neither of these two
+interfaces: they have no `/dev/sev-guest`, and configfs-tsm refuses to make a
+TDX quote. On Azure's AMD VMs use `AzureSevSnpProvider`. For Azure's Intel VMs
+there is no provider yet.
+
+`AzureSevSnpProvider` produces one report at a time: the vTPM of an Azure CVM
+serves a single request, and a report takes 3 to 4 seconds. Handshakes that
+arrive together are completed one after another, so a handshake that waits
+longer than `handshake_timeout` (30 seconds by default) fails. A request that
+finds the vTPM in use by another program waits for it, up to 10 seconds.
 
 ## Features
 
@@ -510,9 +527,9 @@ Test counts depend on features and environment:
 
 | Command | Tests | Notes |
 |---------|-------|-------|
-| `cargo test --features "mock,tcp,tdx"` | ~181 | Full suite without platform packages (110 lib + 70 integration + 1 doc-test). Proxy tests need socket permissions. |
-| `cargo test --features "mock,tcp"` | ~97 | Without TDX, Nitro, or SEV-SNP attestation tests |
-| `cargo test --all-features` | 317 passed + 6 ignored doc-tests | Requires system TSS2 headers for `azure-sev-snp` / `tss-esapi` |
+| `cargo test --features "mock,tcp,tdx"` | ~209 | Full suite without platform packages (115 lib + 93 integration + 1 doc-test). Proxy tests need socket permissions. |
+| `cargo test --features "mock,tcp"` | ~125 | Without TDX, Nitro, or SEV-SNP attestation tests |
+| `cargo test --all-features` | 361 passed + 6 ignored doc-tests | Requires system TSS2 headers for `azure-sev-snp` / `tss-esapi` |
 
 Some integration tests (proxy, session) bind TCP ports and may fail in sandboxed
 environments that restrict `SO_REUSEADDR` or ephemeral port binding. CI is the
@@ -618,7 +635,7 @@ See `benchmark_results/nitro_enclave/` for full data including raw measurements 
 | Key derivation | HKDF-SHA256 | Derive send/recv keys from shared secret + transcript |
 | Encryption | ChaCha20Poly1305 | Per-message AEAD with AAD = `version \|\| msg_type \|\| flags \|\| session_id \|\| sequence` |
 | Transcript | SHA256 | Bind session to attestation + public keys + nonces |
-| Replay protection | Monotonic u64 sequence | Reject any sequence <= last accepted |
+| Ordering, replay and loss detection | Consecutive sequence numbers | Accept only the next number in order, starting from 0: a lower number is a replay, a higher one means frames are missing |
 
 ## Security Hardening
 
@@ -632,11 +649,15 @@ The following security measures have been applied based on a comprehensive audit
 ### Channel Security
 - **All post-handshake frames encrypted** — Heartbeat, shutdown, and error frames are encrypted via AEAD, preventing traffic analysis and injection of unauthenticated control messages. Unencrypted frames in an established session are rejected.
 - **Unified sequence counters** — The AEAD sealer's internal sequence counter is used directly as the frame header sequence number, eliminating desynchronization between the wire format and cryptographic state.
+- **Strict ordering** — The receiver accepts only the next sequence number in order, starting from 0. A repeated or reordered frame is rejected with `CryptoError::SequenceReplay`, and a frame that arrives ahead of the expected number, because earlier frames were lost or withheld, with `CryptoError::SequenceGap`. A removed frame is noticed when the next frame or the end of the stream arrives.
+- **Authenticated end of stream** — The only orderly end of a stream is the encrypted shutdown frame (`Message::Shutdown`). A connection that ends without it is reported as `SessionError::Closed`, which callers should treat as an error, not as the end of the data.
+- **Interrupted sends keep the stream intact** — A frame is queued in the same step that takes its sequence number and leaves the queue only by being written. If a send future is dropped half-way, the rest of the frame is written before the next one; it is never skipped or sent in part.
 - **Bounded read buffer** — The read buffer enforces a maximum size to prevent memory exhaustion from oversized or malicious frames.
 
 ### Handshake Hardening
 - **Handshake timeout** — Configurable via `SessionConfig::handshake_timeout` (default: 30 seconds). Prevents resource exhaustion from stalled or slow handshakes.
 - **Mandatory public key binding** — Each peer's attestation document must include a public key that matches its handshake key exchange. Missing public keys are rejected.
+- **Mandatory nonce binding** — The responder's attestation must carry the nonce the initiator generated for this handshake, and the initiator's attestation the nonce of its own hello. A missing or different nonce is rejected, and so is the initiator's own hello sent back to it.
 - **Measurement verification** — Optional `ExpectedMeasurements` checked during the handshake, before any application data flows. Mismatched PCR/measurement values abort the connection.
 - **Confirmation hash binds both keys** — The confirmation message includes both the send and receive keys, ensuring both parties derived identical key pairs.
 - **Handshake sequence validation** — Frame sequence numbers are validated during the handshake (initiator hello=0, responder hello=0, confirmation=1).
@@ -657,6 +678,8 @@ The following security measures have been applied based on a comprehensive audit
 
 ### Known Limitations
 - **Mutual attestation depends on real providers on both sides** — The protocol carries and verifies attestation documents from both peers. Demo deployments may intentionally pair a real provider on one side with `MockVerifier` on the other side; those demos authenticate only the side backed by a real verifier and must not be described as full production mutual identity.
+- **The initiator's evidence is not challenged** — The responder learns which code holds the initiator's key, but not that the initiator's attestation was produced for this handshake. If the responder needs that, have the initiator attest a value from the responder inside the established session.
+- **Evidence names the code, not the machine** — An attestation shows which measured code holds the peer's key. When several machines run the same code, it does not say which of them answered. Pin a per-machine value (for example Nitro PCR4) or check identity in the application if that matters.
 - **No transport binding** — The channel authenticates the data stream but does not bind to a specific transport address (IP, VSock CID). Perform a transport-level identity check separately if required.
 - **Proxy is TCP-only** — The transparent proxy currently supports TCP backends. VSock proxy support can be added by implementing the same pattern with `tokio-vsock` listeners/streams.
 

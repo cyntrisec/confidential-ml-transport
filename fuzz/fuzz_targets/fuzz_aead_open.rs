@@ -43,14 +43,16 @@ fuzz_target!(|data: &[u8]| {
     let session_id = [0xAA; 32];
     let mut opener = OpeningContext::new(&key, session_id);
 
-    // First open: any sequence is valid (no prior sequence)
+    // A fresh context accepts only sequence 0, so open with it first: this is
+    // the call that runs AEAD decryption on the arbitrary bytes.
+    let _ = opener.open(input.ciphertext, 0, input.msg_type, input.flags);
+
+    // Arbitrary sequence: exercises the ordering checks (replay or gap).
     let _ = opener.open(input.ciphertext, input.sequence, input.msg_type, input.flags);
 
-    // Second open with sequence+1: tests monotonic enforcement path
+    // The number after it, and the same number again.
     if let Some(next_seq) = input.sequence.checked_add(1) {
         let _ = opener.open(input.ciphertext, next_seq, input.msg_type, input.flags);
     }
-
-    // Third open with same sequence: tests replay rejection path
     let _ = opener.open(input.ciphertext, input.sequence, input.msg_type, input.flags);
 });

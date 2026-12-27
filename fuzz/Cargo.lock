@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "confidential-ml-transport"
-version = "0.6.2"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "bytes",

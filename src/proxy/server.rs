@@ -100,49 +100,60 @@ async fn handle_server_connection(
     let mut backend = TcpStream::connect(backend_addr).await.map_err(Error::Io)?;
     backend.set_nodelay(true).ok();
 
-    let (mut backend_read, mut backend_write) = backend.split();
-
-    // Bidirectional relay.
-    let mut buf = vec![0u8; 8192];
-    loop {
-        tokio::select! {
-            // Data from encrypted channel → backend.
-            msg = channel.recv() => {
-                match msg {
-                    Ok(Message::Data(data)) => {
-                        backend_write.write_all(&data).await.map_err(Error::Io)?;
-                        backend_write.flush().await.map_err(Error::Io)?;
-                    }
-                    Ok(Message::Shutdown) => {
-                        tracing::debug!("client sent shutdown");
-                        break;
-                    }
-                    Ok(_) => {} // ignore heartbeats, etc.
-                    Err(e) => {
-                        tracing::debug!(error = %e, "channel recv error");
-                        break;
+    // Bidirectional relay. `Ok` only when the stream ended in an orderly way:
+    // the client sent an authenticated shutdown frame, or the backend finished
+    // and our shutdown frame went out.
+    let relayed: Result<(), Error> = async {
+        let (mut backend_read, mut backend_write) = backend.split();
+        let mut buf = vec![0u8; 8192];
+        loop {
+            tokio::select! {
+                // Data from encrypted channel → backend.
+                msg = channel.recv() => {
+                    match msg {
+                        Ok(Message::Data(data)) => {
+                            backend_write.write_all(&data).await.map_err(Error::Io)?;
+                            backend_write.flush().await.map_err(Error::Io)?;
+                        }
+                        Ok(Message::Shutdown) => {
+                            tracing::debug!("client sent shutdown");
+                            return Ok(());
+                        }
+                        Ok(_) => {} // ignore heartbeats, etc.
+                        Err(e) => {
+                            tracing::debug!(error = %e, "channel recv error");
+                            return Err(e);
+                        }
                     }
                 }
-            }
-            // Data from backend → encrypted channel.
-            n = backend_read.read(&mut buf) => {
-                match n {
-                    Ok(0) => {
-                        tracing::debug!("backend closed");
-                        channel.shutdown().await.ok();
-                        break;
-                    }
-                    Ok(n) => {
-                        channel.send(Bytes::copy_from_slice(&buf[..n])).await?;
-                    }
-                    Err(e) => {
-                        tracing::debug!(error = %e, "backend read error");
-                        break;
+                // Data from backend → encrypted channel.
+                n = backend_read.read(&mut buf) => {
+                    match n {
+                        Ok(0) => {
+                            tracing::debug!("backend closed");
+                            channel.shutdown().await?;
+                            return Ok(());
+                        }
+                        Ok(n) => {
+                            channel.send(Bytes::copy_from_slice(&buf[..n])).await?;
+                        }
+                        Err(e) => {
+                            tracing::debug!(error = %e, "backend read error");
+                            return Err(Error::Io(e));
+                        }
                     }
                 }
             }
         }
     }
+    .await;
 
-    Ok(())
+    if relayed.is_err() {
+        // The encrypted side failed or was cut without an authenticated
+        // shutdown. A normal close here would tell the backend that the client
+        // finished sending; reset the connection instead.
+        super::abort_plaintext(&backend);
+    }
+
+    relayed
 }

@@ -1,4 +1,6 @@
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
@@ -38,6 +40,21 @@ const REPORT_SIZE: usize = 1184;
 /// - User data (pk||nonce) is in VarData `"user-data"` field as hex
 ///
 /// The verifier recovers pk and nonce from the HCL report's VarData.
+///
+/// # One report at a time
+///
+/// The vTPM is one device for the whole machine, so the three steps above
+/// cannot run for two requests at once. Calls to
+/// [`attest`](AttestationProvider::attest) from one process therefore take
+/// turns: each waits until the request before it has ended. A report takes 3
+/// to 4 seconds, so a server that receives several new connections at once
+/// completes about one handshake every 3 to 4 seconds; a handshake that waits
+/// longer than its `handshake_timeout` (30 seconds by default) fails. The work
+/// is done on tokio's blocking pool and does not hold up the async threads.
+///
+/// Other programs on the machine may use the vTPM as well. A request that
+/// finds it in use waits for it, and a report that comes back with another
+/// program's data is asked for again, both for up to 10 seconds.
 #[cfg(target_os = "linux")]
 pub struct AzureSevSnpProvider;
 
@@ -45,16 +62,162 @@ pub struct AzureSevSnpProvider;
 impl AzureSevSnpProvider {
     /// Create a new Azure SEV-SNP provider.
     ///
-    /// Returns an error if the vTPM device is not available.
+    /// Returns an error if the vTPM device is not available. If another program
+    /// is using it, this blocks until it is free, up to 10 seconds.
     pub fn new() -> Result<Self, AttestError> {
         // Verify we can talk to the vTPM by doing a test read.
-        az_cvm_vtpm::vtpm::get_report().map_err(|e| {
-            AttestError::GenerationFailed(format!(
-                "failed to access vTPM — not running inside an Azure CVM? {e}"
-            ))
+        unless_in_use(&vtpm_turns(), || {
+            with_vtpm(|| az_cvm_vtpm::vtpm::get_report().map(Some)).map_err(|e| {
+                AttestError::GenerationFailed(format!(
+                    "failed to access vTPM — not running inside an Azure CVM? {e}"
+                ))
+            })
         })?;
         Ok(Self)
     }
+}
+
+/// The device `az-cvm-vtpm` keeps open for a whole exchange. The kernel gives it
+/// to one opener at a time and answers the next one with `EBUSY`. Programs that
+/// use `/dev/tpmrm0` instead reach the same vTPM and are not held back by this.
+#[cfg(target_os = "linux")]
+const VTPM_DEVICE: &str = "/dev/tpm0";
+
+/// How long a request waits for a vTPM that another program is using.
+#[cfg(target_os = "linux")]
+const VTPM_WAIT: Duration = Duration::from_secs(10);
+
+/// How long the Azure metadata service may take for each step of an answer.
+#[cfg(target_os = "linux")]
+const IMDS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The turn that every vTPM report request of this process has to hold.
+#[cfg(target_os = "linux")]
+fn vtpm_turns() -> std::sync::Arc<tokio::sync::Mutex<()>> {
+    static TURNS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
+        std::sync::OnceLock::new();
+    TURNS.get_or_init(Default::default).clone()
+}
+
+/// Runs a blocking vTPM exchange when it is its turn.
+///
+/// A report request keeps the vTPM open for its whole length, about 3 seconds
+/// of which are spent waiting for the paravisor. A request that starts during
+/// that time cannot open the device and fails at once.
+///
+/// The turn is given back when the exchange has ended, not when the caller
+/// stops waiting for it: an abandoned exchange still occupies the vTPM. A
+/// caller that gives up while it waits for its turn never starts.
+#[cfg(target_os = "linux")]
+async fn one_at_a_time<T, F>(
+    turns: std::sync::Arc<tokio::sync::Mutex<()>>,
+    exchange: F,
+) -> Result<T, AttestError>
+where
+    F: FnOnce() -> Result<T, AttestError> + Send + 'static,
+    T: Send + 'static,
+{
+    let turn = turns.lock_owned().await;
+    off_the_async_threads(move || {
+        let _turn = turn;
+        exchange()
+    })
+    .await
+}
+
+/// Runs a test read of the vTPM, unless a request of this process is using the
+/// vTPM right now: that request has it open, so the read would fail although
+/// the vTPM is there.
+#[cfg(target_os = "linux")]
+fn unless_in_use<T>(
+    turns: &tokio::sync::Mutex<()>,
+    test_read: impl FnOnce() -> Result<T, AttestError>,
+) -> Result<(), AttestError> {
+    match turns.try_lock() {
+        Ok(_turn) => test_read().map(|_| ()),
+        Err(_) => Ok(()),
+    }
+}
+
+/// Runs blocking work without holding up the async threads.
+///
+/// With a tokio runtime the work runs on the blocking pool. Without one it runs
+/// in place, as it always did.
+#[cfg(target_os = "linux")]
+async fn off_the_async_threads<T, F>(work: F) -> Result<T, AttestError>
+where
+    F: FnOnce() -> Result<T, AttestError> + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => runtime.spawn_blocking(work).await.map_err(|e| {
+            AttestError::GenerationFailed(format!("attestation request did not complete: {e}"))
+        })?,
+        Err(_) => work(),
+    }
+}
+
+/// Runs a vTPM exchange, giving way to other programs that use the vTPM.
+#[cfg(target_os = "linux")]
+fn with_vtpm<T, E: std::fmt::Display>(
+    exchange: impl Fn() -> Result<Option<T>, E>,
+) -> Result<T, String> {
+    let in_use = || is_in_use(std::path::Path::new(VTPM_DEVICE));
+    once_undisturbed(VTPM_WAIT, in_use, exchange)
+}
+
+/// Whether somebody else has this device open.
+#[cfg(target_os = "linux")]
+fn is_in_use(device: &std::path::Path) -> bool {
+    const EBUSY: i32 = 16;
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(device);
+    matches!(opened, Err(e) if e.raw_os_error() == Some(EBUSY))
+}
+
+/// Repeats an exchange while another program is in its way, until `limit` has
+/// passed: while the device is in use, or when the exchange brought another
+/// program's data (`None`). A failure with the device free is tried once more,
+/// because the other program may have let go of it just before the look, and
+/// returned if it repeats: then it has another reason.
+#[cfg(target_os = "linux")]
+fn once_undisturbed<T, E: std::fmt::Display>(
+    limit: Duration,
+    in_use: impl Fn() -> bool,
+    exchange: impl Fn() -> Result<Option<T>, E>,
+) -> Result<T, String> {
+    let begun = Instant::now();
+    let mut was_free = false;
+    loop {
+        let (problem, free) = match exchange() {
+            Ok(Some(done)) => return Ok(done),
+            Ok(None) => (
+                "the report carries another program's data".to_string(),
+                false,
+            ),
+            Err(e) => (e.to_string(), !in_use()),
+        };
+        if free && was_free {
+            return Err(problem);
+        }
+        if !free && begun.elapsed() >= limit {
+            return Err(format!("another program is using the vTPM: {problem}"));
+        }
+        was_free = free;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Whether this report was made for other data than `custom_data`. One that
+/// cannot be read here is passed on as it is: judging it is up to the verifier.
+#[cfg(target_os = "linux")]
+fn is_for_other_data(hcl_report: &[u8], custom_data: &[u8]) -> bool {
+    az_cvm_vtpm::hcl::HclReport::new(hcl_report.to_vec())
+        .ok()
+        .and_then(|report| extract_user_data_from_var_data(report.var_data()).ok())
+        .is_some_and(|(public_key, nonce)| [public_key, nonce].concat() != custom_data)
 }
 
 #[cfg(target_os = "linux")]
@@ -91,15 +254,27 @@ impl AttestationProvider for AzureSevSnpProvider {
 
         // Request HCL report with our custom data via vTPM.
         // This writes to NV 0x01400002, waits 3s, then reads from NV 0x01400001.
-        let hcl_report_bytes = az_cvm_vtpm::vtpm::get_report_with_report_data(&custom_data)
+        // One request at a time: see `one_at_a_time`.
+        let hcl_report_bytes = one_at_a_time(vtpm_turns(), move || {
+            with_vtpm(|| {
+                az_cvm_vtpm::vtpm::get_report_with_report_data(&custom_data)
+                    .map(|report| (!is_for_other_data(&report, &custom_data)).then_some(report))
+            })
             .map_err(|e| {
                 AttestError::GenerationFailed(format!("failed to get HCL report via vTPM: {e}"))
-            })?;
+            })
+        })
+        .await?;
 
         // Fetch certificate chain from Azure IMDS THIM endpoint.
-        let cert_chain_bytes = fetch_imds_certificates().map_err(|e| {
-            AttestError::GenerationFailed(format!("failed to fetch certificates from IMDS: {e}"))
-        })?;
+        let cert_chain_bytes = off_the_async_threads(|| {
+            fetch_imds_certificates().map_err(|e| {
+                AttestError::GenerationFailed(format!(
+                    "failed to fetch certificates from IMDS: {e}"
+                ))
+            })
+        })
+        .await?;
 
         // Build wire document: marker + hcl_report_size + hcl_report + cert_chain_size + cert_chain
         let raw = encode_azure_snp_document(&hcl_report_bytes, &cert_chain_bytes);
@@ -578,9 +753,11 @@ fn parse_pem_certificates(pem_str: &str) -> Result<Vec<Vec<u8>>, AttestError> {
 #[cfg(target_os = "linux")]
 fn fetch_imds_certificates() -> Result<Vec<u8>, String> {
     // Azure IMDS THIM endpoint for AMD certification
-    let url = "http://169.254.169.254/metadata/THIM/amd/certification";
-
-    let response = ureq_get_imds(url)?;
+    let response = imds_get(
+        ([169, 254, 169, 254], 80).into(),
+        IMDS_TIMEOUT,
+        "/metadata/THIM/amd/certification",
+    )?;
 
     // Parse JSON response to extract certificates.
     let json: serde_json::Value =
@@ -605,18 +782,21 @@ fn fetch_imds_certificates() -> Result<Vec<u8>, String> {
     Ok(certs.into_bytes())
 }
 
-/// Make a GET request to Azure IMDS with the required Metadata header.
+/// Make a GET request to Azure IMDS with the required Metadata header. Every
+/// step of the exchange may take at most `limit`.
 #[cfg(target_os = "linux")]
-fn ureq_get_imds(url: &str) -> Result<String, String> {
+fn imds_get(server: std::net::SocketAddr, limit: Duration, path: &str) -> Result<String, String> {
     // Use a simple blocking HTTP client. We can't use reqwest (too heavy)
     // and we don't want async here. Use std::net directly.
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
-    let mut stream = TcpStream::connect("169.254.169.254:80")
+    let mut stream = TcpStream::connect_timeout(&server, limit)
         .map_err(|e| format!("failed to connect to IMDS: {e}"))?;
-
-    let path = url.strip_prefix("http://169.254.169.254").unwrap_or(url);
+    stream
+        .set_read_timeout(Some(limit))
+        .and_then(|()| stream.set_write_timeout(Some(limit)))
+        .map_err(|e| format!("failed to set the time limit for IMDS: {e}"))?;
 
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: 169.254.169.254\r\nMetadata: true\r\nConnection: close\r\n\r\n",
@@ -644,6 +824,345 @@ fn ureq_get_imds(url: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The vTPM is stood in for by closures that record when they run.
+    #[cfg(target_os = "linux")]
+    mod vtpm_turns {
+        use super::super::{
+            is_for_other_data, is_in_use, off_the_async_threads, once_undisturbed, one_at_a_time,
+            unless_in_use,
+        };
+        use crate::error::AttestError;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+        use std::sync::{mpsc, Arc};
+        use std::time::{Duration, Instant};
+        use tokio::sync::Mutex;
+
+        fn turns() -> Arc<Mutex<()>> {
+            Arc::new(Mutex::new(()))
+        }
+
+        /// An exchange that says when it has begun and then runs until it is
+        /// told to end (at most 10 seconds, so that a mistake fails the test
+        /// instead of hanging it). `active` counts it while it runs.
+        fn held_exchange(
+            active: Arc<AtomicUsize>,
+        ) -> (
+            impl FnOnce() -> Result<(), AttestError> + Send + 'static,
+            mpsc::Receiver<()>,
+            mpsc::Sender<()>,
+        ) {
+            let (begun_tx, begun_rx) = mpsc::channel();
+            let (end_tx, end_rx) = mpsc::channel::<()>();
+            let exchange = move || {
+                active.fetch_add(1, SeqCst);
+                begun_tx.send(()).unwrap();
+                let _ = end_rx.recv_timeout(Duration::from_secs(10));
+                active.fetch_sub(1, SeqCst);
+                Ok(())
+            };
+            (exchange, begun_rx, end_tx)
+        }
+
+        /// Waits, without blocking an async thread, until `begun` fires.
+        async fn wait_for(begun: mpsc::Receiver<()>) {
+            tokio::task::spawn_blocking(move || {
+                begun
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the exchange should have begun")
+            })
+            .await
+            .unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn exchanges_made_at_once_never_overlap() {
+            let turns = turns();
+            let active = Arc::new(AtomicUsize::new(0));
+            let most_at_once = Arc::new(AtomicUsize::new(0));
+
+            let callers: Vec<_> = (0..8usize)
+                .map(|i| {
+                    let (turns, active, most_at_once) =
+                        (turns.clone(), active.clone(), most_at_once.clone());
+                    tokio::spawn(async move {
+                        one_at_a_time(turns, move || {
+                            let now = active.fetch_add(1, SeqCst) + 1;
+                            most_at_once.fetch_max(now, SeqCst);
+                            std::thread::sleep(Duration::from_millis(20));
+                            active.fetch_sub(1, SeqCst);
+                            Ok(i)
+                        })
+                        .await
+                    })
+                })
+                .collect();
+
+            for (i, caller) in callers.into_iter().enumerate() {
+                assert_eq!(caller.await.unwrap().unwrap(), i, "every caller is served");
+            }
+            assert_eq!(most_at_once.load(SeqCst), 1);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn an_abandoned_exchange_keeps_its_turn_until_it_ends() {
+            let turns = turns();
+            let active = Arc::new(AtomicUsize::new(0));
+            let (exchange, begun, end) = held_exchange(active.clone());
+
+            let first = tokio::spawn(one_at_a_time(turns.clone(), exchange));
+            wait_for(begun).await;
+            // The caller stops waiting; the exchange with the vTPM goes on.
+            first.abort();
+            assert!(first.await.unwrap_err().is_cancelled());
+
+            let next_began = Arc::new(AtomicBool::new(false));
+            let next = tokio::spawn(one_at_a_time(turns, {
+                let (active, next_began) = (active.clone(), next_began.clone());
+                move || {
+                    next_began.store(true, SeqCst);
+                    Ok(active.load(SeqCst))
+                }
+            }));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                !next_began.load(SeqCst),
+                "the next exchange began while the abandoned one was still running"
+            );
+
+            end.send(()).unwrap();
+            assert_eq!(
+                next.await.unwrap().unwrap(),
+                0,
+                "the next exchange begins once the abandoned one has ended"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_caller_that_gives_up_while_waiting_never_starts() {
+            let turns = turns();
+            let (exchange, begun, end) = held_exchange(Arc::new(AtomicUsize::new(0)));
+            let second_ran = Arc::new(AtomicBool::new(false));
+
+            let first = tokio::spawn(one_at_a_time(turns.clone(), exchange));
+            wait_for(begun).await;
+
+            let second = tokio::time::timeout(
+                Duration::from_millis(50),
+                one_at_a_time(turns.clone(), {
+                    let second_ran = second_ran.clone();
+                    move || {
+                        second_ran.store(true, SeqCst);
+                        Ok(())
+                    }
+                }),
+            )
+            .await;
+            assert!(
+                second.is_err(),
+                "the second caller was still waiting for its turn"
+            );
+
+            end.send(()).unwrap();
+            first.await.unwrap().unwrap();
+            // The turn is free again, and the caller that gave up did not use it.
+            one_at_a_time(turns, || Ok(())).await.unwrap();
+            assert!(!second_ran.load(SeqCst));
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn a_failed_exchange_gives_its_turn_back() {
+            let turns = turns();
+            let failed: Result<(), AttestError> = one_at_a_time(turns.clone(), || {
+                Err(AttestError::GenerationFailed("tpm error".into()))
+            })
+            .await;
+            assert!(
+                matches!(failed, Err(AttestError::GenerationFailed(ref m)) if m == "tpm error"),
+                "the exchange's own error is returned as it is"
+            );
+
+            let panicked: Result<(), AttestError> =
+                one_at_a_time(turns.clone(), || panic!("the exchange panics")).await;
+            assert!(matches!(panicked, Err(AttestError::GenerationFailed(_))));
+
+            let next =
+                tokio::time::timeout(Duration::from_secs(10), one_at_a_time(turns, || Ok(7)))
+                    .await
+                    .expect("the turn should be free after a failed exchange");
+            assert_eq!(next.unwrap(), 7);
+        }
+
+        /// One async thread: were it held up, the message could not be sent.
+        #[tokio::test]
+        async fn blocking_work_does_not_hold_up_the_async_thread() {
+            let (tx, rx) = mpsc::channel();
+            tokio::spawn(async move { tx.send(()).unwrap() });
+            off_the_async_threads(move || {
+                rx.recv_timeout(Duration::from_secs(10))
+                    .map_err(|e| AttestError::GenerationFailed(e.to_string()))
+            })
+            .await
+            .expect("the async thread should have gone on meanwhile");
+        }
+
+        #[test]
+        fn a_new_provider_leaves_a_running_exchange_alone() {
+            let turns = turns();
+            let running = turns.clone().try_lock_owned().unwrap();
+            unless_in_use(&turns, || -> Result<(), AttestError> {
+                panic!("the vTPM is in use, a test read would fail")
+            })
+            .unwrap();
+            drop(running);
+
+            // Otherwise the read decides, and nobody else gets the vTPM meanwhile.
+            unless_in_use(&turns, || {
+                assert!(turns.try_lock().is_err());
+                Ok(())
+            })
+            .unwrap();
+            let absent = unless_in_use(&turns, || -> Result<(), AttestError> {
+                Err(AttestError::GenerationFailed("no vTPM".into()))
+            });
+            assert!(matches!(absent, Err(AttestError::GenerationFailed(m)) if m == "no vTPM"));
+        }
+
+        #[test]
+        fn an_exchange_waits_for_another_program() {
+            let tries = AtomicUsize::new(0);
+            let result = once_undisturbed(
+                Duration::from_secs(10),
+                || true,
+                || match tries.fetch_add(1, SeqCst) {
+                    0 | 1 => Err("tpm error"),
+                    _ => Ok(Some(7)),
+                },
+            );
+            assert_eq!((result, tries.into_inner()), (Ok(7), 3));
+        }
+
+        #[test]
+        fn a_report_with_another_programs_data_is_asked_for_again() {
+            let tries = AtomicUsize::new(0);
+            let result: Result<i32, String> = once_undisturbed(
+                Duration::from_secs(10),
+                || false,
+                || match tries.fetch_add(1, SeqCst) {
+                    0 => Ok::<_, String>(None),
+                    _ => Ok(Some(7)),
+                },
+            );
+            assert_eq!((result, tries.into_inner()), (Ok(7), 2));
+        }
+
+        #[test]
+        fn another_program_is_not_waited_for_without_end() {
+            let limit = Duration::from_millis(250);
+            for (disturbed, reason) in [
+                (Err("tpm error"), "tpm error"),
+                (Ok(None), "the report carries another program's data"),
+            ] {
+                let begun = Instant::now();
+                let result: Result<(), String> = once_undisturbed(
+                    limit,
+                    || true,
+                    || {
+                        assert!(begun.elapsed() < Duration::from_secs(10), "still waiting");
+                        disturbed
+                    },
+                );
+                assert_eq!(
+                    result.unwrap_err(),
+                    format!("another program is using the vTPM: {reason}")
+                );
+                assert!(begun.elapsed() >= limit);
+            }
+        }
+
+        #[test]
+        fn a_device_that_was_let_go_of_just_now_is_tried_again() {
+            let tries = AtomicUsize::new(0);
+            let result = once_undisturbed(
+                Duration::from_secs(10),
+                || false,
+                || match tries.fetch_add(1, SeqCst) {
+                    0 => Err("tpm error"),
+                    _ => Ok(Some(7)),
+                },
+            );
+            assert_eq!((result, tries.into_inner()), (Ok(7), 2));
+        }
+
+        #[test]
+        fn a_failure_of_another_kind_is_returned_after_one_more_try() {
+            let tries = AtomicUsize::new(0);
+            let result: Result<(), String> = once_undisturbed(
+                Duration::from_secs(10),
+                || false,
+                || {
+                    assert!(tries.fetch_add(1, SeqCst) < 10, "still trying");
+                    Err("tpm error")
+                },
+            );
+            assert_eq!(
+                (result, tries.into_inner()),
+                (Err("tpm error".to_string()), 2)
+            );
+        }
+
+        #[test]
+        fn a_report_made_for_other_data_is_recognized() {
+            // Header (32 bytes), SNP report (1184), five numbers of which the third
+            // says "SNP" and the fifth is the length of the JSON that follows.
+            let report_with = |user_data: &[u8]| {
+                let json = format!(r#"{{"keys":[],"user-data":"{}"}}"#, hex::encode(user_data));
+                let mut report = vec![0u8; 32 + 1184];
+                for number in [0, 1, 2, 1, json.len() as u32] {
+                    report.extend_from_slice(&number.to_le_bytes());
+                }
+                report.extend_from_slice(json.as_bytes());
+                report
+            };
+            let (ours, theirs) = ([0x42u8; 64], [0x37u8; 64]);
+            assert!(!is_for_other_data(&report_with(&ours), &ours));
+            assert!(is_for_other_data(&report_with(&theirs), &ours));
+            // Not readable here: left to the verifier.
+            assert!(!is_for_other_data(b"not a report", &ours));
+        }
+
+        #[test]
+        fn a_missing_or_free_device_is_not_in_use() {
+            assert!(!is_in_use(std::path::Path::new("/nonexistent/tpm0")));
+            assert!(!is_in_use(std::path::Path::new("/dev/null")));
+        }
+
+        #[test]
+        fn works_without_a_tokio_runtime() {
+            let turns = turns();
+            let first = futures::executor::block_on(one_at_a_time(turns.clone(), || Ok(1)));
+            let second = futures::executor::block_on(one_at_a_time(turns, || Ok(2)));
+            assert_eq!((first.unwrap(), second.unwrap()), (1, 2));
+        }
+    }
+
+    /// A metadata service that takes the request and never answers.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_unanswered_certificate_request_ends() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = silent.local_addr().unwrap();
+        let (begun, limit) = (Instant::now(), Duration::from_millis(200));
+        // In a thread of its own, so that a mistake fails the test instead of hanging it.
+        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || ended_tx.send(imds_get(server, limit, "/")));
+        let error = ended_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the request should end by itself")
+            .unwrap_err();
+        assert!(error.contains("failed to read IMDS response"), "{error}");
+        assert!(begun.elapsed() >= limit);
+    }
 
     #[test]
     fn document_roundtrip() {

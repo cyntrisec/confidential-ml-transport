@@ -34,6 +34,12 @@ use types::{AttestationDocument, VerifiedAttestation};
 pub trait AttestationProvider: Send + Sync {
     /// Generate an attestation document, optionally binding user data, a nonce,
     /// and a public key into the attestation.
+    ///
+    /// The nonce has to be bound as given: the handshake compares it with the value
+    /// that the peer's [`AttestationVerifier`] returns in
+    /// [`VerifiedAttestation::nonce`](types::VerifiedAttestation::nonce). On the
+    /// responder side it is the nonce chosen by the initiator, so treat it as
+    /// untrusted input, and do not return a document made for an earlier call.
     async fn attest(
         &self,
         user_data: Option<&[u8]>,
