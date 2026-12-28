@@ -1,8 +1,8 @@
 # Security Policy
 
-If you find a security problem, please report it privately, not in a public issue: use GitHub's private vulnerability reporting in this repository or write to contact@cyntrisec.com. Please allow reasonable time before publishing details.
+To report a security problem in the latest release, write to contact@cyntrisec.com. Please do not open a public issue.
 
-This code is provided as is. Reports are read when time allows. We do not promise a reply, a fix, a deadline, a CVE or a reward. Only the latest version is considered.
+Cyntrisec does not run a bug bounty and pays no rewards. The code is provided as is: no reply, fix, timeline, CVE or acknowledgment is guaranteed.
 
 ## Security design
 
