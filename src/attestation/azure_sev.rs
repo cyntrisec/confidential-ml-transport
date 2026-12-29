@@ -87,9 +87,16 @@ const VTPM_DEVICE: &str = "/dev/tpm0";
 #[cfg(target_os = "linux")]
 const VTPM_WAIT: Duration = Duration::from_secs(10);
 
-/// How long the Azure metadata service may take for each step of an answer.
+/// How long an exchange with the Azure metadata service may take in all:
+/// connecting, sending the request and receiving the response to its end.
 #[cfg(target_os = "linux")]
 const IMDS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Largest response taken from the Azure metadata service. The certificates it
+/// returns take a few kilobytes, and a handshake accepts no attestation
+/// document above 64 KiB; this is four times that.
+#[cfg(target_os = "linux")]
+const IMDS_MAX_RESPONSE: usize = 256 * 1024;
 
 /// The turn that every vTPM report request of this process has to hold.
 #[cfg(target_os = "linux")]
@@ -756,6 +763,7 @@ fn fetch_imds_certificates() -> Result<Vec<u8>, String> {
     let response = imds_get(
         ([169, 254, 169, 254], 80).into(),
         IMDS_TIMEOUT,
+        IMDS_MAX_RESPONSE,
         "/metadata/THIM/amd/certification",
     )?;
 
@@ -782,35 +790,93 @@ fn fetch_imds_certificates() -> Result<Vec<u8>, String> {
     Ok(certs.into_bytes())
 }
 
-/// Make a GET request to Azure IMDS with the required Metadata header. Every
-/// step of the exchange may take at most `limit`.
+/// Make a GET request to Azure IMDS with the required Metadata header.
+///
+/// The whole exchange, from connecting to the end of the response, may take at
+/// most `limit`, and the response at most `max_response` bytes. Both bounds are
+/// kept here because nothing else can keep them: the request runs on a blocking
+/// thread, which goes on when the caller gives up. A service that sends a
+/// little at a time, or without end, would otherwise hold that thread and its
+/// memory for as long as it likes.
 #[cfg(target_os = "linux")]
-fn imds_get(server: std::net::SocketAddr, limit: Duration, path: &str) -> Result<String, String> {
+fn imds_get(
+    server: std::net::SocketAddr,
+    limit: Duration,
+    max_response: usize,
+    path: &str,
+) -> Result<String, String> {
     // Use a simple blocking HTTP client. We can't use reqwest (too heavy)
     // and we don't want async here. Use std::net directly.
-    use std::io::{Read, Write};
+    use std::io::{ErrorKind, Read, Write};
     use std::net::TcpStream;
 
-    let mut stream = TcpStream::connect_timeout(&server, limit)
-        .map_err(|e| format!("failed to connect to IMDS: {e}"))?;
-    stream
-        .set_read_timeout(Some(limit))
-        .and_then(|()| stream.set_write_timeout(Some(limit)))
-        .map_err(|e| format!("failed to set the time limit for IMDS: {e}"))?;
+    let deadline = Instant::now() + limit;
+    // The time left for the exchange, or `None` once it has run out. Each
+    // socket operation gets what is left as its own time limit.
+    let time_left = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+    };
+    let out_of_time =
+        |step: &str| format!("failed to {step}: the exchange did not end within {limit:?}");
+    // A socket time limit that ran out is reported as one of these two.
+    let timed_out =
+        |e: &std::io::Error| matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut);
+
+    let left = time_left().ok_or_else(|| out_of_time("connect to IMDS"))?;
+    let mut stream = TcpStream::connect_timeout(&server, left).map_err(|e| {
+        if timed_out(&e) {
+            out_of_time("connect to IMDS")
+        } else {
+            format!("failed to connect to IMDS: {e}")
+        }
+    })?;
 
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: 169.254.169.254\r\nMetadata: true\r\nConnection: close\r\n\r\n",
         path
     );
 
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|e| format!("failed to send IMDS request: {e}"))?;
+    let mut unsent = request.as_bytes();
+    while !unsent.is_empty() {
+        let left = time_left().ok_or_else(|| out_of_time("send IMDS request"))?;
+        stream
+            .set_write_timeout(Some(left))
+            .map_err(|e| format!("failed to set the time limit for IMDS: {e}"))?;
+        match stream.write(unsent) {
+            Ok(0) => return Err("failed to send IMDS request: connection closed".to_string()),
+            Ok(sent) => unsent = &unsent[sent..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if timed_out(&e) => return Err(out_of_time("send IMDS request")),
+            Err(e) => return Err(format!("failed to send IMDS request: {e}")),
+        }
+    }
 
-    let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .map_err(|e| format!("failed to read IMDS response: {e}"))?;
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let left = time_left().ok_or_else(|| out_of_time("read IMDS response"))?;
+        stream
+            .set_read_timeout(Some(left))
+            .map_err(|e| format!("failed to set the time limit for IMDS: {e}"))?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(received) => {
+                if received > max_response - response.len() {
+                    return Err(format!(
+                        "failed to read IMDS response: it is larger than {max_response} bytes"
+                    ));
+                }
+                response.extend_from_slice(&chunk[..received]);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) if timed_out(&e) => return Err(out_of_time("read IMDS response")),
+            Err(e) => return Err(format!("failed to read IMDS response: {e}")),
+        }
+    }
+    let response =
+        String::from_utf8(response).map_err(|e| format!("failed to read IMDS response: {e}"))?;
 
     // Parse HTTP response — find the body after \r\n\r\n.
     let body_start = response
@@ -1146,22 +1212,142 @@ mod tests {
         }
     }
 
-    /// A metadata service that takes the request and never answers.
+    /// Stand-ins for the metadata service, and requests to them that cannot
+    /// hang the test run.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn an_unanswered_certificate_request_ends() {
-        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let server = silent.local_addr().unwrap();
-        let (begun, limit) = (Instant::now(), Duration::from_millis(200));
-        // In a thread of its own, so that a mistake fails the test instead of hanging it.
-        let (ended_tx, ended_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || ended_tx.send(imds_get(server, limit, "/")));
-        let error = ended_rx
-            .recv_timeout(Duration::from_secs(10))
-            .expect("the request should end by itself")
-            .unwrap_err();
-        assert!(error.contains("failed to read IMDS response"), "{error}");
-        assert!(begun.elapsed() >= limit);
+    mod metadata_request {
+        use super::super::imds_get;
+        use std::io::{Read, Write};
+        use std::net::{SocketAddr, TcpListener, TcpStream};
+        use std::time::{Duration, Instant};
+
+        /// Start of every response of the stand-in services.
+        const HEAD: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n";
+
+        /// A service on a free local port. `answer` gets the connection once
+        /// the request has arrived in full.
+        fn service(answer: impl FnOnce(TcpStream) + Send + 'static) -> SocketAddr {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let (mut connection, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    match connection.read(&mut byte) {
+                        Ok(1) => request.push(byte[0]),
+                        _ => return,
+                    }
+                }
+                answer(connection);
+            });
+            address
+        }
+
+        /// The result of a request and how long it took. The request runs in a
+        /// thread of its own, so that a mistake fails the test instead of
+        /// hanging it.
+        fn get(
+            server: SocketAddr,
+            limit: Duration,
+            max_response: usize,
+        ) -> (Result<String, String>, Duration) {
+            let begun = Instant::now();
+            let (ended_tx, ended_rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || ended_tx.send(imds_get(server, limit, max_response, "/")));
+            let result = ended_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the request should end by itself");
+            (result, begun.elapsed())
+        }
+
+        /// A metadata service that takes the request and never answers.
+        #[test]
+        fn an_unanswered_certificate_request_ends() {
+            let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+            let limit = Duration::from_millis(200);
+            let (result, took) = get(silent.local_addr().unwrap(), limit, 64 * 1024);
+            let error = result.unwrap_err();
+            assert!(error.contains("failed to read IMDS response"), "{error}");
+            assert!(error.contains("did not end within 200ms"), "{error}");
+            assert!(took >= limit);
+        }
+
+        /// A metadata service that answers a few bytes at a time. Each byte
+        /// comes well within the time limit, the whole answer does not.
+        #[test]
+        fn a_certificate_response_that_trickles_in_ends_at_the_time_limit() {
+            let server = service(|mut connection| {
+                // A complete, valid response, spread over three seconds.
+                let mut response = HEAD.to_vec();
+                response.extend_from_slice(b"{\"vcekCert\":\"slow\"}");
+                let pause = Duration::from_secs(3) / response.len() as u32;
+                for byte in response {
+                    if connection.write_all(&[byte]).is_err() {
+                        return;
+                    }
+                    std::thread::sleep(pause);
+                }
+            });
+            let limit = Duration::from_millis(300);
+            let (result, took) = get(server, limit, 64 * 1024);
+            let error = result.expect_err("the answer took three seconds");
+            assert!(error.contains("failed to read IMDS response"), "{error}");
+            assert!(error.contains("did not end within 300ms"), "{error}");
+            assert!(took >= limit, "ended after {took:?}");
+            assert!(took < Duration::from_millis(1500), "ended after {took:?}");
+        }
+
+        /// A metadata service whose answer is far larger than any certificate.
+        #[test]
+        fn a_certificate_response_that_is_too_large_is_cut_off() {
+            const SENT: usize = 8 * 1024 * 1024;
+            let server = service(|mut connection| {
+                let _ = connection.write_all(HEAD);
+                let block = [b'a'; 64 * 1024];
+                for _ in 0..SENT / block.len() {
+                    if connection.write_all(&block).is_err() {
+                        return;
+                    }
+                }
+            });
+            let (result, took) = get(server, Duration::from_secs(5), 64 * 1024);
+            // Only the length: a failure here must not print megabytes.
+            let error = result
+                .map(|body| body.len())
+                .expect_err("the answer is 8 MiB");
+            assert!(error.contains("larger than 65536 bytes"), "{error}");
+            assert!(took < Duration::from_secs(4), "ended after {took:?}");
+        }
+
+        /// An answer within both limits comes back as it was sent, also when
+        /// it arrives in parts and fills the size limit to the last byte.
+        #[test]
+        fn a_certificate_response_within_the_limits_is_returned() {
+            let body = "{\"vcekCert\":\"-----BEGIN CERTIFICATE-----\\nMIIB\\n\"}";
+            let limit = Duration::from_secs(5);
+            let in_parts = move || {
+                service(move |mut connection| {
+                    // The second request hangs up early: a failed write is its business.
+                    let (first, second) = body.as_bytes().split_at(10);
+                    let _ = connection.write_all(HEAD);
+                    let _ = connection.write_all(first);
+                    std::thread::sleep(Duration::from_millis(50));
+                    let _ = connection.write_all(second);
+                })
+            };
+            let exact = HEAD.len() + body.len();
+
+            let (result, _) = get(in_parts(), limit, exact);
+            assert_eq!(result.as_deref(), Ok(body));
+
+            let (result, _) = get(in_parts(), limit, exact - 1);
+            let error = result.unwrap_err();
+            assert!(
+                error.contains(&format!("larger than {} bytes", exact - 1)),
+                "{error}"
+            );
+        }
     }
 
     #[test]

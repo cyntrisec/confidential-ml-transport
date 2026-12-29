@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-29
+
+### Fixed
+
+- **`SecureChannel` gives the memory of a large message back as soon as it is sent.** Since 0.7.0 a channel keeps its write buffer between calls, so that a send that was interrupted can be completed. A buffer that had grown past 64 KiB was meant to be released once its content was written. The check looked at the buffer when it no longer showed its size, so the release came one send late: the memory of a large message stayed with the channel until its next send, and for good on a channel that sent nothing more. With the default limit that is up to 32 MiB. The buffer is now released when the last byte of such a message is written, also when the send was interrupted and a later call completed it. Buffers up to 64 KiB are kept and reused as before.
+- **`AzureSevSnpProvider`: the certificate request has one time limit, and a size limit.** The 10 seconds applied to each step of the request to the Azure metadata service, and each piece of the answer counted as a step. An answer that kept arriving in small pieces was waited for without end, and nothing limited its size. The whole exchange (connecting, sending the request, receiving the answer to its end) now has to finish within 10 seconds, and an answer above 256 KiB is refused.
+
 ## [0.7.0] - 2026-12-27
 
 **Upgrade both ends of a connection together.** The handshake version changed (see Changed below), so a peer on 0.6.2 or earlier and a peer on 0.7.0 cannot open a session with each other. The frame layout is the same.
@@ -254,6 +261,7 @@ Initial release.
 - Session retry with exponential backoff.
 - Measurement/PCR verification.
 
+[0.7.1]: https://github.com/cyntrisec/confidential-ml-transport/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/cyntrisec/confidential-ml-transport/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/cyntrisec/confidential-ml-transport/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/cyntrisec/confidential-ml-transport/compare/v0.6.0...v0.6.1

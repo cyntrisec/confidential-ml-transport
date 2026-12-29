@@ -1,4 +1,4 @@
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_util::codec::{Decoder, Encoder};
 use zeroize::Zeroize;
@@ -94,6 +94,11 @@ pub struct SecureChannel<T> {
     /// skip and a frame is never sent in part, even when the caller drops a
     /// send future half-way.
     write_buf: BytesMut,
+    /// How much of `write_buf` the transport has taken. The buffer itself is
+    /// not advanced while it drains: an advanced `BytesMut` reports only the
+    /// capacity behind its read position, so a large allocation would look
+    /// small once it is drained and would stay until the next send.
+    write_pos: usize,
     codec: FrameCodec,
     #[allow(dead_code)]
     config: SessionConfig,
@@ -142,6 +147,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> SecureChannel<T> {
             opener,
             read_buf: residual,
             write_buf: BytesMut::new(),
+            write_pos: 0,
             codec: FrameCodec::with_max_payload_size(config.max_payload_size),
             config,
             peer_attestation,
@@ -217,6 +223,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> SecureChannel<T> {
             opener,
             read_buf: residual,
             write_buf: BytesMut::new(),
+            write_pos: 0,
             codec: FrameCodec::with_max_payload_size(config.max_payload_size),
             config,
             peer_attestation,
@@ -451,13 +458,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> SecureChannel<T> {
     /// Write out everything in the write buffer, then flush the transport.
     ///
     /// Cancel safe: each `write` either hands some bytes to the transport, and
-    /// exactly those are removed from the buffer, or hands over nothing. A
-    /// dropped future leaves the rest queued for the next call.
+    /// exactly those are counted as written, or hands over nothing. A dropped
+    /// future leaves the rest queued for the next call.
     async fn flush_write_buf(&mut self) -> Result<(), Error> {
-        while !self.write_buf.is_empty() {
+        while self.write_pos < self.write_buf.len() {
             let n = self
                 .transport
-                .write(&self.write_buf)
+                .write(&self.write_buf[self.write_pos..])
                 .await
                 .map_err(Error::Io)?;
             if n == 0 {
@@ -466,10 +473,16 @@ impl<T: AsyncRead + AsyncWrite + Unpin> SecureChannel<T> {
                     "transport accepted no bytes",
                 )));
             }
-            self.write_buf.advance(n);
+            self.write_pos += n;
         }
+        // Drained. A small buffer is emptied and used again; a large one is
+        // given back, so that one large frame costs its memory only while it
+        // is on its way.
+        self.write_pos = 0;
         if self.write_buf.capacity() > WRITE_BUF_RETAIN {
             self.write_buf = BytesMut::new();
+        } else {
+            self.write_buf.clear();
         }
         self.transport.flush().await.map_err(Error::Io)?;
         Ok(())
@@ -624,5 +637,134 @@ mod tests {
         assert_eq!(seal_timing.frame_type, FrameType::Data);
         assert_eq!(seal_timing.input_len, b"timed payload".len());
         assert!(client.last_timing().is_none());
+    }
+
+    type Duplex = tokio::io::DuplexStream;
+
+    /// A connected pair over an in-memory pipe of the given size.
+    async fn pair(pipe: usize) -> (SecureChannel<Duplex>, SecureChannel<Duplex>) {
+        let (client_io, server_io) = tokio::io::duplex(pipe);
+        let provider = MockProvider::new();
+        let verifier = MockVerifier::new();
+        let config = SessionConfig::development();
+        tokio::try_join!(
+            SecureChannel::connect_with_attestation(
+                client_io,
+                &provider,
+                &verifier,
+                config.clone(),
+            ),
+            SecureChannel::accept_with_attestation(server_io, &provider, &verifier, config),
+        )
+        .expect("handshake should succeed")
+    }
+
+    /// Whether the write buffer still owns more memory than it may keep.
+    ///
+    /// `capacity()` cannot answer that for a buffer that was advanced: it
+    /// counts only what lies behind the read position. `try_reclaim` reports
+    /// what the buffer could take without allocating, wherever that lies.
+    fn keeps_a_large_allocation<T>(channel: &mut SecureChannel<T>) -> bool {
+        channel.write_buf.try_reclaim(WRITE_BUF_RETAIN + 1)
+    }
+
+    async fn recv_data<T>(channel: &mut SecureChannel<T>) -> Bytes
+    where
+        T: AsyncRead + AsyncWrite + Unpin,
+    {
+        let message = tokio::time::timeout(std::time::Duration::from_secs(20), channel.recv())
+            .await
+            .expect("no message arrived in time")
+            .expect("recv failed");
+        match message {
+            Message::Data(bytes) => bytes,
+            other => panic!("expected a data message, got {other:?}"),
+        }
+    }
+
+    /// One large frame must not keep its memory once it is sent.
+    #[tokio::test]
+    async fn large_frame_gives_its_memory_back_when_sent() {
+        const LARGE: usize = 4 * 1024 * 1024;
+        let (mut client, mut server) = pair(64 * 1024).await;
+
+        let payload = Bytes::from(vec![0xA5u8; LARGE]);
+        let reader = tokio::spawn(async move { recv_data(&mut server).await });
+        client.send(payload.clone()).await.unwrap();
+        assert_eq!(reader.await.unwrap(), payload);
+
+        assert_eq!(client.write_pos, 0);
+        assert!(client.write_buf.is_empty());
+        assert!(
+            !keeps_a_large_allocation(&mut client),
+            "the write buffer still owns the allocation of the large frame"
+        );
+        assert_eq!(client.write_buf.capacity(), 0);
+    }
+
+    /// Small frames keep using one buffer: it is neither given back nor grown.
+    #[tokio::test]
+    async fn small_frames_keep_one_buffer() {
+        const SMALL: usize = 1024;
+        let (mut client, mut server) = pair(64 * 1024).await;
+
+        let payload = Bytes::from(vec![0x3Cu8; SMALL]);
+        client.send(payload.clone()).await.unwrap();
+        assert_eq!(recv_data(&mut server).await, payload);
+        let kept = client.write_buf.capacity();
+        assert!(kept >= SMALL, "the buffer of a small frame was given back");
+        assert!(kept <= WRITE_BUF_RETAIN);
+
+        for _ in 0..16 {
+            client.send(payload.clone()).await.unwrap();
+            assert_eq!(recv_data(&mut server).await, payload);
+            assert_eq!(client.write_pos, 0);
+            assert!(client.write_buf.is_empty());
+            assert_eq!(client.write_buf.capacity(), kept);
+        }
+        assert!(!keeps_a_large_allocation(&mut client));
+    }
+
+    /// A large send that is dropped half-way is finished by the next call. The
+    /// frame arrives whole, and its memory is given back all the same.
+    #[tokio::test]
+    async fn abandoned_large_send_arrives_whole_and_gives_its_memory_back() {
+        const LARGE: usize = 1024 * 1024;
+        let (mut client, mut server) = pair(16 * 1024).await;
+
+        // Nobody reads yet: the pipe fills and the send waits with most of the
+        // frame still queued.
+        let payload = Bytes::from((0..LARGE).map(|i| (i % 251) as u8).collect::<Vec<u8>>());
+        let abandoned = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            client.send(payload.clone()),
+        )
+        .await;
+        assert!(
+            abandoned.is_err(),
+            "the send should still be waiting for the peer"
+        );
+        assert!(client.write_pos > 0, "part of the frame should be written");
+        assert!(client.write_pos < client.write_buf.len());
+
+        let reader = tokio::spawn(async move {
+            let first = recv_data(&mut server).await;
+            let second = recv_data(&mut server).await;
+            (first, second)
+        });
+
+        // What every send does first: write out what an earlier call left.
+        client.flush_write_buf().await.unwrap();
+        assert_eq!(client.write_pos, 0);
+        assert!(client.write_buf.is_empty());
+        assert!(
+            !keeps_a_large_allocation(&mut client),
+            "the write buffer still owns the allocation of the abandoned frame"
+        );
+
+        client.send(Bytes::from_static(b"after")).await.unwrap();
+        let (first, second) = reader.await.unwrap();
+        assert_eq!(first, payload);
+        assert_eq!(&second[..], b"after");
     }
 }

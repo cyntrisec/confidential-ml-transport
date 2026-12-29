@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "confidential-ml-transport"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "async-trait",
  "aws-nitro-enclaves-nsm-api",
