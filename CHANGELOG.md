@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-29
+
 ### Fixed
 
 - **`SecureChannel` gives the memory of a large message back as soon as it is sent.** Since 0.7.0 a channel keeps its write buffer between calls, so that a send that was interrupted can be completed. A buffer that had grown past 64 KiB was meant to be released once its content was written. The check looked at the buffer when it no longer showed its size, so the release came one send late: the memory of a large message stayed with the channel until its next send, and for good on a channel that sent nothing more. With the default limit that is up to 32 MiB. The buffer is now released when the last byte of such a message is written, also when the send was interrupted and a later call completed it. Buffers up to 64 KiB are kept and reused as before.
@@ -259,6 +261,7 @@ Initial release.
 - Session retry with exponential backoff.
 - Measurement/PCR verification.
 
+[0.7.1]: https://github.com/cyntrisec/confidential-ml-transport/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/cyntrisec/confidential-ml-transport/compare/v0.6.2...v0.7.0
 [0.6.2]: https://github.com/cyntrisec/confidential-ml-transport/compare/v0.6.1...v0.6.2
 [0.6.1]: https://github.com/cyntrisec/confidential-ml-transport/compare/v0.6.0...v0.6.1
